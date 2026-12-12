@@ -8,7 +8,7 @@ defmodule Continuum.ChainSafetyTest do
 
   import Ecto.Query
 
-  alias Continuum.{ActivityOperations, Pruner, Test}
+  alias Continuum.{ActivityOperations, Pruner, Snapshot, Test}
   alias Continuum.Runtime.Instance
   alias Continuum.Runtime.Journal.Postgres
   alias Continuum.Schema.{ActivityOperation, ActivityTask, Event, Run, RunIngressKey, Signal}
@@ -17,6 +17,8 @@ defmodule Continuum.ChainSafetyTest do
     use Continuum.Workflow, version: 1
 
     def run({:next, value}), do: continue_as_new(value)
+    def run(:fail), do: raise("child failed")
+    def run(:cancel), do: await(signal(:cancel_me))
     def run(value), do: value
   end
 
@@ -56,6 +58,14 @@ defmodule Continuum.ChainSafetyTest do
   defmodule RetryParent do
     use Continuum.Workflow, version: 1
 
+    def run({:twice, input}) do
+      ref = start_child(Echo, input, id: "child")
+      await(signal(:ready))
+      result = await_child(ref)
+      :ok = activity(Dependency.run(result))
+      {:twice, result, await_child(ref)}
+    end
+
     def run(:consumed) do
       ref = start_child(Echo, :consumed, id: "child")
       await(signal(:ready))
@@ -70,6 +80,18 @@ defmodule Continuum.ChainSafetyTest do
       :ok = activity(Dependency.run(value))
       {:received, await_child(ref)}
     end
+  end
+
+  defmodule RetryThenContinue do
+    use Continuum.Workflow
+
+    def run(:first) do
+      value = await(signal(:next))
+      :ok = activity(Dependency.run(value))
+      continue_as_new(:second)
+    end
+
+    def run(:second), do: await(signal(:done))
   end
 
   setup %{repo: repo} do
@@ -105,6 +127,80 @@ defmodule Continuum.ChainSafetyTest do
 
     on_exit(fn -> Instance.register(%{Instance.lookup(name) | repo: nil}) end)
     %{opts: [instance: name]}
+  end
+
+  test "a stale plan cannot prune a predecessor or its delivery IDs after retry and continuation",
+       %{repo: repo, opts: opts} do
+    start_failing_dependency()
+    {:ok, id} = Continuum.start(RetryThenContinue, :first, opts)
+    assert {:ok, :delivered} = Continuum.signal_unique(id, :next, :value, "once", opts)
+    assert {:error, %{state: :failed}} = Test.drive(id, opts)
+    expire(repo, id)
+    assert {:ok, %{run_ids: [^id]} = plan} = Pruner.plan(repo: repo, older_than_days: 1)
+
+    Agent.update(Dependency, fn _ -> false end)
+    task = repo.one!(from(t in ActivityTask, where: t.run_id == ^id))
+    retry = [operator: "test", reason: "dependency recovered", execute: true] ++ opts
+    assert {:ok, %{status: :executed}} = ActivityOperations.retry(task.id, retry)
+    :ok = Test.drive_until_state(id, [:completed], opts)
+    tail = successor(repo, id)
+    :ok = Test.drive_until_state(tail, [:suspended], opts)
+    expire(repo, id)
+
+    assert {:error, :plan_changed} = Pruner.execute(plan, repo: repo)
+    assert repo.get(Run, id)
+    assert {:ok, :duplicate} = Continuum.signal_unique(id, :next, :retry, "once", opts)
+    :ok = Continuum.signal(id, :done, :ok, opts)
+    assert {:ok, %{run_id: ^tail, result: :ok}} = Test.drive(id, opts)
+    expire(repo, id)
+    assert {:error, :plan_changed} = Pruner.execute(plan, repo: repo)
+    assert {:ok, %{run_count: 2}} = Pruner.plan(repo: repo)
+  end
+
+  test "pruning rechecks the exact original completion cutoff", %{repo: repo, opts: opts} do
+    {:ok, id} = Continuum.start(Echo, :ok, opts)
+    assert {:ok, %{result: :ok}} = Test.drive(id, opts)
+    expire(repo, id)
+    assert {:ok, %{run_ids: [^id]} = plan} = Pruner.plan(repo: repo, older_than_days: 5)
+
+    repo.update_all(from(r in Run, where: r.id == ^id),
+      set: [completed_at: plan.completed_before]
+    )
+
+    assert {:error, :plan_changed} = Pruner.execute(plan, repo: repo)
+    assert repo.get!(Run, id).state == "completed"
+  end
+
+  test "archived root and predecessor IDs stay reserved until the last cycle is pruned",
+       %{repo: repo, opts: opts} do
+    {:ok, root} = Continuum.start(Wait, :root, opts)
+    :ok = Test.drive_until_state(root, [:completed], opts)
+    middle = successor(repo, root)
+    :ok = Test.drive_until_state(middle, [:completed], opts)
+    tail = successor(repo, middle)
+    :ok = Test.drive_until_state(tail, [:suspended], opts)
+    expire(repo, root)
+    archive(repo)
+    instance = Instance.lookup(opts[:instance])
+
+    for id <- [root, middle] do
+      refute repo.get(Run, id)
+      start = [run_id: id, namespace: "unrelated", idempotency_key: "new"] ++ opts
+      assert {:error, :already_exists} = Continuum.start(Echo, :new, start)
+      assert {:error, :already_exists} = Postgres.start_run(instance, id, Echo, :new)
+      multi = Continuum.Multi.enqueue(Ecto.Multi.new(), :run, Echo, :new, start)
+      assert {:error, :run, :already_exists, _} = repo.transaction(multi, mode: :immediate)
+      refute repo.get(Run, id)
+      refute repo.exists?(RunIngressKey)
+    end
+
+    :ok = Continuum.signal(root, :done, :original, opts)
+    assert {:ok, %{run_id: ^tail, result: :original}} = Test.drive(root, opts)
+    expire(repo, root)
+    assert {:ok, %{run_ids: [^tail]} = plan} = Pruner.plan(repo: repo)
+    assert {:ok, %{deleted_run_count: 1}} = Pruner.execute(plan, repo: repo)
+    assert {:ok, ^root} = Continuum.start(Echo, :new, [run_id: root] ++ opts)
+    assert {:ok, %{result: :new}} = Test.drive(root, opts)
   end
 
   test "a waiting parent receives the same result with and without pruning", ctx do
@@ -213,6 +309,70 @@ defmodule Continuum.ChainSafetyTest do
     assert {:ok, %{result: {:received, :consumed}}} = Test.drive(parent, opts)
   end
 
+  test "a child start retained only in a snapshot protects both retry paths",
+       %{repo: repo, opts: opts} = ctx do
+    {parent, child, task, retry_opts} = failed_parent(ctx, :unconsumed)
+    compact_parent(ctx, task, :prefix)
+    assert {:ok, %{status: :planned}} = ActivityOperations.retry(task.id, retry_opts)
+    prune_child(repo, parent, child)
+
+    assert {:error, :missing_child_history} = ActivityOperations.retry(task.id, retry_opts)
+
+    instance = Instance.lookup(opts[:instance])
+    policy = Continuum.Activity.Policy.normalize!(retry: [max_attempts: 1])
+
+    assert {:error, :missing_child_history} =
+             Postgres.retry_discarded_activity!(instance, task.id, policy, "test", "recovered")
+
+    assert repo.get!(Run, parent).state == "failed"
+    assert repo.aggregate(ActivityTask, :count) == 1
+    refute repo.exists?(ActivityOperation)
+  end
+
+  test "a missing raw prefix without a snapshot cannot be retried", %{repo: repo} = ctx do
+    {parent, _child, task, opts} = failed_parent(ctx, :unconsumed)
+    repo.delete_all(from(e in Event, where: e.run_id == ^parent and e.seq == 0))
+    assert {:error, :incomplete_retry_history} = ActivityOperations.retry(task.id, opts)
+  end
+
+  test "a live await fails instead of suspending on a missing unobserved child",
+       %{repo: repo, opts: opts} = ctx do
+    {parent, child} = waiting_parent(ctx, :value)
+    # Simulate a child deleted by an older release.
+    repo.delete_all(from(r in Run, where: r.id == ^child))
+    :ok = Continuum.signal(parent, :ready, :go, opts)
+
+    assert {:error, %{state: :failed, error: %{reason: %{reason: :missing_child_history}}}} =
+             Test.drive(parent, opts)
+  end
+
+  for {mode, input, event} <- [
+        {:raw, :value, :child_completed},
+        {:mixed, :fail, :child_failed},
+        {:prefix, :cancel, :child_cancelled},
+        {:full, :fail, :child_failed},
+        {:legacy, {:error, :child_cancelled}, :child_completed}
+      ] do
+    test "a second await after pruning reuses the first outcome from #{mode} history",
+         %{repo: repo, opts: opts} = ctx do
+      {parent, child, task, retry_opts} =
+        failed_parent(ctx, {:twice, unquote(Macro.escape(input))})
+
+      compact_parent(ctx, task, unquote(mode))
+      prune_child(repo, parent, child)
+      Agent.update(Dependency, fn _ -> false end)
+
+      assert {:ok, %{status: :executed}} =
+               ActivityOperations.retry(task.id, [execute: true] ++ retry_opts)
+
+      assert {:ok, %{result: {:twice, first, second}}} = Test.drive(parent, opts)
+      assert first == second
+
+      assert %{type: unquote(event), child_run_id: ^child} =
+               Postgres.load(Instance.lookup(opts[:instance]), parent) |> List.last()
+    end
+  end
+
   test "archival keeps the path from a retained root through an expired middle to a live tail",
        %{repo: repo, opts: opts} do
     {:ok, root} = Continuum.start(Wait, :root, opts)
@@ -307,18 +467,61 @@ defmodule Continuum.ChainSafetyTest do
     repo.one!(from(r in Run, where: r.continued_from_run_id == ^id, select: r.id))
   end
 
-  defp failed_parent(%{repo: repo, opts: opts} = ctx, value) do
+  defp start_failing_dependency do
     start_supervised!(%{
       id: Dependency,
       start: {Agent, :start_link, [fn -> true end, [name: Dependency]]}
     })
+  end
 
+  defp failed_parent(%{repo: repo, opts: opts} = ctx, value) do
+    start_failing_dependency()
     {parent, child} = waiting_parent(ctx, value, RetryParent)
     :ok = Continuum.signal(parent, :ready, :go, opts)
     assert {:error, %{state: :failed}} = Test.drive(parent, opts)
     task = repo.one!(from(t in ActivityTask, where: t.run_id == ^parent))
     retry_opts = [operator: "test", reason: "dependency recovered"] ++ opts
     {parent, child, task, retry_opts}
+  end
+
+  defp prune_child(repo, parent, child) do
+    expire(repo, child)
+    expire(repo, parent)
+    assert {:ok, %{run_ids: [^child]} = plan} = Pruner.plan(repo: repo)
+    assert {:ok, %{deleted_run_count: 1}} = Pruner.execute(plan, repo: repo)
+  end
+
+  defp compact_parent(_ctx, _task, :raw), do: :ok
+
+  defp compact_parent(%{repo: repo, opts: opts}, task, mode) do
+    instance = Instance.lookup(opts[:instance])
+    run = repo.get!(Run, task.run_id)
+    events = Postgres.load(instance, run.id)
+
+    prefix =
+      case mode do
+        :mixed -> Enum.take(events, 1)
+        :full -> events
+        _ -> Enum.take(events, task.seq)
+      end
+
+    assert {:ok, snapshot} = Snapshot.compact(run.id, run.version_hash, prefix)
+
+    snapshot =
+      if mode == :legacy do
+        steps =
+          Map.new(snapshot.steps_by_seq, fn {seq, step} ->
+            {seq, Map.delete(step, "child_status")}
+          end)
+
+        %{snapshot | steps_by_seq: steps}
+      else
+        snapshot
+      end
+
+    :ok = Postgres.take_snapshot!(instance, snapshot)
+    cut = min(task.seq, snapshot.through_seq + 1)
+    repo.delete_all(from(e in Event, where: e.run_id == ^run.id and e.seq < ^cut))
   end
 
   defp archive(repo) do
@@ -350,7 +553,18 @@ defmodule Continuum.ChainSafetyTest do
         )
       )
 
-    assert {:ok, %{state: :completed}} = Test.drive(child, opts)
+    case input do
+      {:twice, :fail} ->
+        assert {:error, %{state: :failed}} = Test.drive(child, opts)
+
+      {:twice, :cancel} ->
+        :ok = Test.drive_until_state(child, [:suspended], opts)
+        :ok = Continuum.cancel(child, opts)
+
+      _ ->
+        assert {:ok, %{state: :completed}} = Test.drive(child, opts)
+    end
+
     {parent, child}
   end
 
@@ -358,7 +572,9 @@ defmodule Continuum.ChainSafetyTest do
     past = DateTime.add(DateTime.utc_now(), -10, :day)
 
     repo.update_all(
-      from(r in Run, where: r.correlation_id == ^root and r.state in ["completed", "failed"]),
+      from(r in Run,
+        where: r.correlation_id == ^root and r.state in ["completed", "failed", "cancelled"]
+      ),
       set: [completed_at: past, retention_until: past]
     )
   end

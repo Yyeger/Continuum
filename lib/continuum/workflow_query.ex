@@ -32,7 +32,8 @@ defmodule Continuum.WorkflowQuery do
   defp default_journal(instance), do: Journal.for_repo(instance.repo)
 
   defp answer(instance, journal, id, name, namespace, opts) do
-    with {:ok, module, input, snapshot, events} <- load(instance, journal, id, namespace, opts) do
+    with {:ok, module, input, state, snapshot, events} <-
+           load(instance, journal, id, namespace, opts) do
       # Pass only the read-only replay options. Neither the journal nor an
       # alternative entrypoint is under the caller's control.
       module
@@ -40,6 +41,7 @@ defmodule Continuum.WorkflowQuery do
         instance: instance,
         run_id: id,
         query_name: name,
+        query_state: state,
         snapshot: snapshot,
         follow_journaled_entrypoint: false
       )
@@ -82,7 +84,7 @@ defmodule Continuum.WorkflowQuery do
            ),
          {:ok, %{entrypoint: entry}} <- VersionRegistry.resolve(run.workflow, run.version_hash),
          {:ok, {snapshot, events}} <- BoundedHistory.load(instance, id, entry, opts) do
-      {:ok, entry, DurableTerm.decode!(run.input), snapshot, events}
+      {:ok, entry, DurableTerm.decode!(run.input), run.state, snapshot, events}
     else
       :error -> {:error, :not_found}
       {:error, {:run_not_found, _}} -> {:error, :not_found}
@@ -100,7 +102,7 @@ defmodule Continuum.WorkflowQuery do
       if Keyword.get(opts, :snapshot, true) do
         run.snapshots
         |> Enum.max_by(& &1.through_seq, fn -> nil end)
-        |> Replay.compatible_snapshot(run.workflow)
+        |> BoundedHistory.usable_snapshot(run.workflow, run.run_id)
       end
 
     events =
@@ -121,7 +123,9 @@ defmodule Continuum.WorkflowQuery do
         {:error, :history_byte_limit}
 
       true ->
-        {:ok, run.workflow, run.input, snapshot, events}
+        with :ok <- BoundedHistory.check_sequence(snapshot, events) do
+          {:ok, run.workflow, run.input, run.state, snapshot, events}
+        end
     end
   end
 
@@ -133,7 +137,8 @@ defmodule Continuum.WorkflowQuery do
     end
   end
 
-  defp result({:error, :query_not_found} = error, _), do: error
+  defp result({:error, reason} = error, _) when reason in [:query_not_found, :incomplete_history],
+    do: error
 
   defp result({:error, {:error, %Continuum.ReplayDriftError{}, _}}, _),
     do: {:error, :replay_drift}

@@ -16,6 +16,16 @@
   Use `--named --repo MyApp.BillingRepo` for a named runtime.
 - Replay parallel compensation batches in named queries and keep UTC leases,
   timers and retries working during timezone provider outages.
+- Return `:incomplete_history` when a named query finds gaps or stops at
+  a pending effect in a completed run. Manual retries can recover a child's
+  recorded outcome from a snapshot when the parent awaits it again.
+- Reject stale pruning plans if the chain has grown or a run no longer
+  meets the original age cutoff. Reserve archived IDs still referenced by runs.
+- Check the expected namespace on locked signal and cancellation writes,
+  lease acquisition and await results, including when a run ID is reused.
+- Preserve the schedule retry budget during drain and the cron cursor
+  when a timezone lookup fails during a repeated hour. Support Observer
+  navigation when mounted at `/`.
 
 These fixes require no additional migration after v0.11.0.
 

@@ -7,7 +7,7 @@ defmodule Continuum.SignalContract do
   once the option is present, undeclared names are rejected.
   """
 
-  alias Continuum.Runtime.Instance
+  alias Continuum.Runtime.{Instance, NamespacePrecondition}
 
   @builtins [:any, :atom, :binary, :boolean, :integer, :list, :map, :number]
 
@@ -65,20 +65,20 @@ defmodule Continuum.SignalContract do
   defp declarations_literal!(declarations), do: declarations
 
   @doc false
-  @spec validate_delivery(Instance.t(), module(), binary(), term(), term()) ::
+  @spec validate_delivery(Instance.t(), module(), binary(), term(), term(), binary() | nil) ::
           :ok | {:error, term()}
-  def validate_delivery(%Instance{} = instance, journal, run_id, name, payload) do
-    with {:ok, contracts} <- contracts_for_run(instance, journal, run_id) do
+  def validate_delivery(%Instance{} = instance, journal, run_id, name, payload, namespace \\ nil) do
+    with {:ok, contracts} <- contracts_for_run(instance, journal, run_id, namespace) do
       validate(contracts, name, payload)
     end
   end
 
   @doc false
-  @spec contracts_for_run(Instance.t(), module(), binary()) ::
+  @spec contracts_for_run(Instance.t(), module(), binary(), binary() | nil) ::
           {:ok, contracts()} | {:error, term()}
-  def contracts_for_run(%Instance{} = instance, journal, run_id) do
+  def contracts_for_run(%Instance{} = instance, journal, run_id, namespace \\ nil) do
     if function_exported?(journal, :get_run, 2) do
-      case journal.get_run(instance, run_id) do
+      case NamespacePrecondition.get_run(instance, journal, run_id, namespace) do
         nil ->
           {:error, :not_found}
 

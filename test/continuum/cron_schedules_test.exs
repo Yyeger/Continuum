@@ -41,6 +41,21 @@ defmodule Continuum.CronSchedulesTest do
     def time_zone_periods_from_wall_datetime(_, _), do: exit(:noproc)
   end
 
+  defmodule IntermittentZone do
+    @behaviour Calendar.TimeZoneDatabase
+
+    def fail_next_wall_lookup, do: Process.put(__MODULE__, true)
+
+    @impl true
+    defdelegate time_zone_period_from_utc_iso_days(days, zone), to: TimeZoneInfo.TimeZoneDatabase
+
+    @impl true
+    def time_zone_periods_from_wall_datetime(at, zone) do
+      if Process.delete(__MODULE__), do: exit(:noproc)
+      TimeZoneInfo.TimeZoneDatabase.time_zone_periods_from_wall_datetime(at, zone)
+    end
+  end
+
   setup %{repo: repo} do
     if repo == SQLiteRepo, do: SQLiteCase.reset!()
     previous = Calendar.get_time_zone_database()
@@ -126,6 +141,38 @@ defmodule Continuum.CronSchedulesTest do
 
     assert {:ok, [~U[2024-10-27 00:59:00.000000Z]], ~U[2024-10-27 02:00:00.000000Z]} =
              Cron.due(definition, ~U[2024-10-27 01:15:00Z], 25)
+  end
+
+  test "coalescing pauses on a transient ambiguity lookup error without emitting an older slot",
+       %{
+         opts: opts,
+         instance: instance,
+         repo: repo
+       } do
+    opts = Keyword.merge(opts, starts_at: ~U[2024-10-26 00:00:00Z], missed: :skip)
+    {:ok, id} = Continuum.schedule_cron(Flow, nil, "* * * * *", opts)
+    {:ok, %{next_occurrence_at: cursor} = definition} = Schedules.get_recurring(id, opts)
+    Calendar.put_time_zone_database(IntermittentZone)
+
+    # At the second 02:15 in Rome, falling back to an ordinary wall-clock
+    # search would emit the first 02:15 and leave another 44 minutes due.
+    now = ~U[2024-10-27 01:15:00Z]
+    IntermittentZone.fail_next_wall_lookup()
+
+    assert {:error, {:invalid_time_zone, :time_zone_database_unavailable}} =
+             Cron.due(definition, now, 25)
+
+    assert {:ok, [~U[2024-10-27 00:59:00.000000Z]], ~U[2024-10-27 02:00:00.000000Z]} =
+             Cron.due(definition, now, 25)
+
+    IntermittentZone.fail_next_wall_lookup()
+    assert {:ok, 0} = RecurringSchedules.materialize(instance, 25)
+    assert [] == occurrences(repo, id)
+
+    assert {:ok, %{state: "paused", next_occurrence_at: ^cursor, last_error: error}} =
+             Schedules.get_recurring(id, opts)
+
+    assert error =~ "time_zone_database_unavailable"
   end
 
   test "cron backfills share DST rules and UTC occurrence identity with live generation", %{

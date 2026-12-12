@@ -104,9 +104,29 @@ defmodule Continuum.Replay.BoundedHistory do
     limits = Keyword.fetch!(opts, :limits)
 
     with {:ok, snapshot, bytes} <- snapshot(instance, id, entrypoint, opts),
-         {:ok, events} <- events(instance, id, snapshot, limits, bytes) do
+         {:ok, events} <- events(instance, id, snapshot, limits, bytes),
+         :ok <- check_sequence(snapshot, events) do
       {:ok, {snapshot, events}}
     end
+  end
+
+  def check_sequence(snapshot, events) do
+    start = if snapshot, do: snapshot.through_seq + 1, else: 0
+
+    events
+    |> Enum.reduce_while(start, fn
+      %{seq: seq}, seq -> {:cont, seq + 1}
+      _, _ -> {:halt, :gap}
+    end)
+    |> case do
+      :gap -> {:error, :incomplete_history}
+      _ -> :ok
+    end
+  end
+
+  def usable_snapshot(snapshot, entrypoint, id) do
+    if Continuum.Snapshot.contiguous?(snapshot) and snapshot.run_id == id,
+      do: Continuum.Replay.compatible_snapshot(snapshot, entrypoint)
   end
 
   defp snapshot(instance, id, entrypoint, opts) do
@@ -120,6 +140,8 @@ defmodule Continuum.Replay.BoundedHistory do
             order_by: [desc: s.through_seq, desc: s.id],
             limit: 1,
             select: %{
+              run_id: s.run_id,
+              through_seq: s.through_seq,
               version_hash: s.version_hash,
               bytes: fragment("octet_length(?)", s.payload),
               payload:
@@ -153,9 +175,11 @@ defmodule Continuum.Replay.BoundedHistory do
         snapshot =
           row.payload
           |> Continuum.Snapshot.decode()
-          |> Continuum.Replay.compatible_snapshot(entrypoint)
+          |> usable_snapshot(entrypoint, row.run_id)
 
-        {:ok, snapshot, if(snapshot, do: row.bytes, else: 0)}
+        if snapshot && snapshot.through_seq == row.through_seq,
+          do: {:ok, snapshot, row.bytes},
+          else: {:ok, nil, 0}
     end
   rescue
     # Keep the live journal's fallback for corrupt or unsupported envelopes.

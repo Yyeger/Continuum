@@ -22,6 +22,7 @@ ids are UUIDs. Service layers can add an expected-value guard to every access:
 Continuum.get_run(run_id, namespace: "tenant-a")
 Continuum.await(run_id, 5_000, namespace: "tenant-a")
 Continuum.signal(run_id, :approved, %{}, namespace: "tenant-a")
+Continuum.signal_unique(run_id, :approved, %{}, "delivery-42", namespace: "tenant-a")
 Continuum.cancel(run_id, namespace: "tenant-a")
 Continuum.set_attributes(run_id, %{region: "eu"}, namespace: "tenant-a")
 ```
@@ -30,6 +31,13 @@ Every guarded operation returns `{:error, :not_found}` when the run does not
 exist or its namespace differs, without revealing which case occurred and
 without mutating the run. Signal, cancel, and await retain their existing
 behavior of following `continue_as_new` to the live tip.
+
+PostgreSQL and SQLite check the namespace again when they lock a run for
+signal delivery or cancellation. The same guard covers lease acquisition
+and pending cancellation requests to unreachable owners. If pruning frees
+an ID and another namespace reuses it, an earlier request cannot affect
+the replacement. A guarded await uses completion notifications to wake up
+and reads its result from the journal with the namespace filter applied.
 
 The host application still owns authentication and authorization; the guard
 prevents an already-authorized service path from accidentally crossing tenant

@@ -91,6 +91,16 @@ defmodule Continuum.Runtime.Journal.InMemory do
     |> unwrap_write!(:fail!)
   end
 
+  @doc false
+  def cancel_run!(instance, run_id, _token, nil), do: fail!(instance, run_id, :cancelled, nil)
+
+  def cancel_run!(instance, run_id, _token, namespace) do
+    case GenServer.call(__MODULE__, {:cancel, instance, run_id, namespace}) do
+      {:error, :not_found} = error -> error
+      result -> unwrap_write!(result, :cancel_run!)
+    end
+  end
+
   @doc """
   Buffer a signal in the run's in-memory mailbox.
 
@@ -115,7 +125,7 @@ defmodule Continuum.Runtime.Journal.InMemory do
 
     GenServer.call(
       __MODULE__,
-      {:deliver_signal, instance.name, run_id, name, payload, delivery_id}
+      {:deliver_signal, instance.name, run_id, name, payload, delivery_id, opts[:namespace]}
     )
   end
 
@@ -290,6 +300,13 @@ defmodule Continuum.Runtime.Journal.InMemory do
     end
   end
 
+  def handle_call({:cancel, instance, run_id, namespace}, from, state) do
+    case get_run_state(state, instance.name, run_id) do
+      %{namespace: ^namespace} -> handle_call({:fail, instance, run_id, :cancelled}, from, state)
+      _ -> {:reply, {:error, :not_found}, state}
+    end
+  end
+
   def handle_call({:fail, instance, run_id, error}, _from, state) do
     {public_error, stacktrace} = Continuum.RunFailure.split(error)
 
@@ -316,12 +333,15 @@ defmodule Continuum.Runtime.Journal.InMemory do
   end
 
   def handle_call(
-        {:deliver_signal, instance_name, run_id, name, payload, delivery_id},
+        {:deliver_signal, instance_name, run_id, name, payload, delivery_id, namespace},
         _from,
         state
       ) do
     case get_run_state(state, instance_name, run_id) do
       nil ->
+        {:reply, {:error, :not_found}, state}
+
+      %{namespace: current} when not is_nil(namespace) and current != namespace ->
         {:reply, {:error, :not_found}, state}
 
       # Parity with the Postgres adapter: buffering a signal no run can ever

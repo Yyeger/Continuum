@@ -14,6 +14,8 @@ defmodule Continuum.Observer.Router do
   Continuum ships no built-in Observer authentication.
   """
 
+  alias Continuum.Observer.Path
+
   @doc """
   Defines the Observer routes under `path`.
 
@@ -86,21 +88,21 @@ defmodule Continuum.Observer.Router do
         )
 
         Phoenix.LiveView.Router.live(
-          unquote(base) <> "/runs/:id",
+          unquote(Path.run(base, ":id")),
           Continuum.Observer.RunLive,
           :show,
           as: :continuum_observer_run
         )
 
         Phoenix.LiveView.Router.live(
-          unquote(base) <> "/schedules",
+          unquote(Path.schedules(base, nil)),
           Continuum.Observer.SchedulesLive,
           :index,
           as: :continuum_observer_schedules
         )
 
         Phoenix.LiveView.Router.live(
-          unquote(base) <> "/health",
+          unquote(Path.health(base)),
           Continuum.Observer.HealthLive,
           :show,
           as: :continuum_observer_health

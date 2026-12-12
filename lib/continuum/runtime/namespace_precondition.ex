@@ -17,14 +17,26 @@ defmodule Continuum.Runtime.NamespacePrecondition do
 
       {:ok, namespace} ->
         with {:ok, namespace} <- normalize(namespace),
-             %{namespace: ^namespace} <- journal.get_run(instance, resolved_run_id) do
+             %{namespace: ^namespace} <- get_run(instance, journal, resolved_run_id, namespace) do
           {:ok, resolved_run_id}
         else
           nil -> {:error, :not_found}
-          %{namespace: _other} -> {:error, :not_found}
-          %{} -> {:error, :not_found}
           {:error, _reason} = error -> error
         end
+    end
+  end
+
+  # Apply the guard on every read, including after a PubSub wake or a
+  # continuation. A pruned run ID can refer to a different namespace by then.
+  def get_run(instance, journal, id, nil), do: journal.get_run(instance, id)
+
+  def get_run(instance, journal, id, namespace) when is_durable_journal(journal),
+    do: journal.get_run(instance, id, namespace)
+
+  def get_run(instance, journal, id, namespace) do
+    case journal.get_run(instance, id) do
+      %{namespace: ^namespace} = run -> run
+      _ -> nil
     end
   end
 

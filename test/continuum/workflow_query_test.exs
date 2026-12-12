@@ -25,6 +25,16 @@ defmodule Continuum.WorkflowQueryTest do
     def run(_), do: set_query(:status, :new)
   end
 
+  defmodule Approval do
+    use Continuum.Workflow
+
+    def run(_) do
+      set_query(:status, :waiting)
+      decision = await(signal(:decision))
+      set_query(:status, decision)
+    end
+  end
+
   defmodule FirstEffect do
     use Continuum.Workflow
 
@@ -152,6 +162,64 @@ defmodule Continuum.WorkflowQueryTest do
     assert {:ok, {:reviewed, :approved}} = Continuum.query(id, :status, opts)
   end
 
+  test "a completed approval cannot revert to waiting when its event partition expires",
+       %{opts: opts, instance: instance, journal: journal, repo: repo} do
+    {:ok, id} = Continuum.start(Approval, nil, opts)
+    :ok = Continuum.Test.drive_until_state(id, [:suspended], opts)
+    assert {:ok, :waiting} = Continuum.query(id, :status, opts)
+    :ok = Continuum.signal(id, :decision, :approved, opts)
+    assert {:ok, %{state: :completed}} = Continuum.Test.drive(id, opts)
+    assert {:ok, :approved} = Continuum.query(id, :status, opts)
+
+    hash = Approval.__continuum_workflow__().version_hash
+    {:ok, snapshot} = Continuum.Snapshot.compact(id, hash, journal.load(instance, id))
+    repo.delete_all(from(e in Event, where: e.run_id == ^id))
+    assert {:error, :incomplete_history} = Continuum.query(id, :status, opts)
+
+    :ok = journal.take_snapshot!(instance, snapshot)
+    assert {:ok, :approved} = Continuum.query(id, :status, opts)
+    assert {:error, :incomplete_history} = Continuum.query(id, :status, [snapshot: false] ++ opts)
+
+    for steps <- [%{}, %{0 => Map.delete(snapshot.steps_by_seq[0], :result)}] do
+      repo.update_all(from(s in Snapshot, where: s.run_id == ^id),
+        set: [payload: Continuum.Snapshot.encode(%{snapshot | steps_by_seq: steps})]
+      )
+
+      assert {:error, :incomplete_history} = Continuum.query(id, :status, opts)
+    end
+  end
+
+  test "a cancelled run can show a recorded wait until that history is removed",
+       %{repo: repo, opts: opts} do
+    {:ok, id} = Continuum.start(Approval, nil, opts)
+    :ok = Continuum.Test.drive_until_state(id, [:suspended], opts)
+    :ok = Continuum.cancel(id, opts)
+    assert {:ok, :waiting} = Continuum.query(id, :status, opts)
+    repo.delete_all(from(e in Event, where: e.run_id == ^id))
+    assert {:error, :incomplete_history} = Continuum.query(id, :status, opts)
+    repo.update_all(from(r in Run, where: r.id == ^id), set: [state: "failed"])
+    assert {:error, :incomplete_history} = Continuum.query(id, :status, opts)
+  end
+
+  test "missing events require a snapshot covering the exact gap",
+       %{opts: opts, instance: instance, journal: journal, repo: repo} do
+    {:ok, id} = Continuum.start(Review, 12, opts)
+    :ok = Continuum.Test.drive_until_state(id, [:suspended], opts)
+    :ok = Continuum.signal(id, :review, :approved, opts)
+    assert {:ok, %{state: :completed}} = Continuum.Test.drive(id, opts)
+    hash = Review.__continuum_workflow__().version_hash
+    [first | _] = journal.load(instance, id)
+    {:ok, snapshot} = Continuum.Snapshot.compact(id, hash, [first])
+
+    repo.delete_all(from(e in Event, where: e.run_id == ^id and e.seq == 0))
+    assert {:error, :incomplete_history} = Continuum.query(id, :status, opts)
+    :ok = journal.take_snapshot!(instance, snapshot)
+    assert {:ok, {:reviewed, :approved}} = Continuum.query(id, :status, opts)
+
+    repo.delete_all(from(e in Event, where: e.run_id == ^id and e.seq == 2))
+    assert {:error, :incomplete_history} = Continuum.query(id, :status, opts)
+  end
+
   test "the tail cannot schedule an activity, start workers, or register a missing version",
        %{opts: opts, instance: instance, journal: journal, repo: repo} do
     id = Ecto.UUID.generate()
@@ -228,6 +296,12 @@ defmodule Continuum.WorkflowQueryTest do
     assert state(repo) == before
 
     repo.delete_all(from(e in Event, where: e.run_id == ^id and e.seq >= 6))
+    assert {:error, :incomplete_history} = Continuum.query(id, :status, opts)
+
+    repo.update_all(from(r in Run, where: r.id == ^id),
+      set: [state: "suspended", completed_at: nil]
+    )
+
     before = state(repo)
     assert {:ok, :refunding} = Continuum.query(id, :status, opts)
     assert state(repo) == before

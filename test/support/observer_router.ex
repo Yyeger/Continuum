@@ -37,6 +37,7 @@ defmodule Continuum.Test.ObserverRouter do
     pipe_through(:browser)
 
     continuum_observer("/continuum")
+    continuum_observer("/")
   end
 
   scope "/" do

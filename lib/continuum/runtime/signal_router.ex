@@ -62,7 +62,14 @@ defmodule Continuum.Runtime.SignalRouter do
     with {:ok, run_id} <-
            Continuum.Runtime.NamespacePrecondition.resolve(instance, journal, run_id, opts),
          :ok <-
-           Continuum.SignalContract.validate_delivery(instance, journal, run_id, name, payload) do
+           Continuum.SignalContract.validate_delivery(
+             instance,
+             journal,
+             run_id,
+             name,
+             payload,
+             opts[:namespace]
+           ) do
       case journal do
         journal when is_durable_journal(journal) ->
           deliver_durable(journal, instance, run_id, name, payload, opts)

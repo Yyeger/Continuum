@@ -48,6 +48,12 @@ to the input and answer. A failed or interrupted replay returns an error
 such as `:replay_drift`, `:replay_failed` or `:replay_timeout` without
 returning a partial answer.
 
+If a partition was dropped, replay needs a compatible snapshot that covers
+the missing prefix. A gap in the sequence or a completed or failed run that
+stops at a pending effect returns `{:error, :incomplete_history}`. A cancelled
+run may still show a recorded wait. Retain the events
+or a complete snapshot for as long as clients need to query the run.
+
 ## Search attributes
 
 Continuum stores operator-facing metadata on `continuum_runs.attributes`, a JSONB

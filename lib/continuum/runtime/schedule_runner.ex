@@ -32,10 +32,15 @@ defmodule Continuum.Runtime.ScheduleRunner do
     instance = Instance.lookup(Keyword.get(opts, :instance, Continuum))
     batch_size = Keyword.get(opts, :batch_size, @default_batch_size)
 
-    with {:ok, _count} <- Continuum.RecurringSchedules.materialize(instance, batch_size),
-         {:ok, schedules} <- claim(instance, batch_size) do
-      Enum.each(schedules, &start_schedule(instance, &1))
-      {:ok, length(schedules)}
+    # Match Engine's claim gate, including runtimes configured without a heartbeater.
+    if is_nil(Process.whereis(instance.heartbeater)) or Continuum.ready?(instance: instance) do
+      with {:ok, _count} <- Continuum.RecurringSchedules.materialize(instance, batch_size),
+           {:ok, schedules} <- claim(instance, batch_size) do
+        Enum.each(schedules, &start_schedule(instance, &1))
+        {:ok, length(schedules)}
+      end
+    else
+      {:ok, 0}
     end
   end
 
@@ -167,14 +172,29 @@ defmodule Continuum.Runtime.ScheduleRunner do
   defp start_schedule(instance, schedule) do
     notify(instance, schedule, :claimed)
 
-    case existing_start(instance.repo, schedule) || start_new(instance, schedule) do
+    case try_start(instance, schedule) do
       :started -> notify(instance, schedule, :started)
       :ok -> recover_started(instance, schedule)
+      {:error, :not_ready} -> release_unstarted(instance, schedule)
       {:collision, reason} -> give_up(instance, schedule, inspect(reason))
       {:error, reason} -> retry_later(instance, schedule, reason)
     end
+  end
+
+  defp try_start(instance, schedule) do
+    existing_start(instance.repo, schedule) || start_new(instance, schedule)
   rescue
-    error -> retry_later(instance, schedule, error)
+    error -> {:error, error}
+  end
+
+  # A drain can win the race with Engine's reservation after we claimed the
+  # batch. No engine took this attempt. Older owners remain fenced by the
+  # scheduled state until the next claim increments the attempt again.
+  defp release_unstarted(instance, schedule) do
+    instance.repo.update_all(ScheduleClaim.owned(schedule),
+      set: [state: "scheduled", claimed_at: nil],
+      inc: [attempt: -1]
+    )
   end
 
   # A caller can supply a run ID. Only the occurrence's scoped ingress key and
@@ -236,6 +256,8 @@ defmodule Continuum.Runtime.ScheduleRunner do
 
   defp start_error(_schedule, {:already_started, id}) when is_binary(id),
     do: {:collision, :idempotency_key_collision}
+
+  defp start_error(_schedule, :already_exists), do: {:collision, :run_id_collision}
 
   defp start_error(_schedule, reason), do: {:error, reason}
 

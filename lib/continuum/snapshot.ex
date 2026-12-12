@@ -68,6 +68,32 @@ defmodule Continuum.Snapshot do
   @spec encoded_size(t()) :: non_neg_integer()
   def encoded_size(%__MODULE__{} = snapshot), do: byte_size(encode(snapshot))
 
+  # A snapshot step can cover a pair, an entire batch or an activity retry
+  # chain. Verify the covered range without expanding it into raw events.
+  @doc false
+  @spec contiguous?(t()) :: boolean()
+  def contiguous?(%__MODULE__{through_seq: last, steps_by_seq: steps})
+      when is_integer(last) and last >= 0 and is_map(steps) do
+    covers_prefix?(steps, 0, last + 1, map_size(steps))
+  end
+
+  def contiguous?(_), do: false
+
+  defp covers_prefix?(_steps, cursor, stop, 0), do: cursor == stop
+
+  defp covers_prefix?(steps, cursor, stop, remaining) do
+    case Map.get(steps, cursor) do
+      %{advance_by: size} = step when is_integer(size) and size > 0 ->
+        has_result?(step) and covers_prefix?(steps, cursor + size, stop, remaining - 1)
+
+      _ ->
+        false
+    end
+  end
+
+  defp has_result?(%{effect_type: :activity_batch} = step), do: Map.has_key?(step, :results)
+  defp has_result?(step), do: Map.has_key?(step, :result)
+
   @doc """
   Compact a contiguous event list into snapshot steps.
 
@@ -186,28 +212,34 @@ defmodule Continuum.Snapshot do
        ) do
     event
     |> one_step(:start_child, workflow, child_run_id)
-    |> put_step_hash(:input_hash, Map.get(event, :input_hash))
+    |> put_step_field(:input_hash, Map.get(event, :input_hash))
   end
 
   defp step_from(%{type: :run_continued_as_new, next_run_id: next_run_id} = event, _rest) do
     event
     |> one_step(:continue_as_new, :continue_as_new, next_run_id)
-    |> put_step_hash(:next_input_hash, Map.get(event, :next_input_hash))
+    |> put_step_field(:next_input_hash, Map.get(event, :next_input_hash))
   end
 
   defp step_from(
          %{type: :child_completed, child_run_id: child_run_id, result: result} = event,
          _rest
        ) do
-    one_step(event, :await_child, child_run_id, result)
+    event
+    |> one_step(:await_child, child_run_id, result)
+    |> put_step_field("child_status", :completed)
   end
 
   defp step_from(%{type: :child_failed, child_run_id: child_run_id, error: error} = event, _rest) do
-    one_step(event, :await_child, child_run_id, {:error, error})
+    event
+    |> one_step(:await_child, child_run_id, {:error, error})
+    |> put_step_field("child_status", :failed)
   end
 
   defp step_from(%{type: :child_cancelled, child_run_id: child_run_id} = event, _rest) do
-    one_step(event, :await_child, child_run_id, {:error, :child_cancelled})
+    event
+    |> one_step(:await_child, child_run_id, {:error, :child_cancelled})
+    |> put_step_field("child_status", :cancelled)
   end
 
   defp step_from(%{type: :compensation_scheduled, target_activity_id: tid} = event, rest) do
@@ -242,7 +274,7 @@ defmodule Continuum.Snapshot do
   defp step_from(%{type: :activity_batch_scheduled} = event, rest) do
     {schedules, after_schedules} = batch_schedules(event, rest)
 
-    with :ok <- contiguous?([event | schedules]),
+    with :ok <- contiguous_events?([event | schedules]),
          {:ok, terminals} <- batch_terminals(after_schedules, length(schedules) + 1),
          {:ok, results} <- batch_results([event | schedules], terminals) do
       {:ok,
@@ -334,7 +366,7 @@ defmodule Continuum.Snapshot do
     Enum.split_while(rest, &(&1.type == :activity_batch_scheduled))
   end
 
-  defp contiguous?(events) do
+  defp contiguous_events?(events) do
     events
     |> Enum.chunk_every(2, 1, :discard)
     |> Enum.reduce_while(:ok, fn [a, b], :ok ->
@@ -424,13 +456,13 @@ defmodule Continuum.Snapshot do
     end
   end
 
-  defp put_step_hash({:ok, step, advance_by}, _key, nil), do: {:ok, step, advance_by}
+  defp put_step_field({:ok, step, advance_by}, _key, nil), do: {:ok, step, advance_by}
 
-  defp put_step_hash({:ok, step, advance_by}, key, hash) do
-    {:ok, Map.put(step, key, hash), advance_by}
+  defp put_step_field({:ok, step, advance_by}, key, value) do
+    {:ok, Map.put(step, key, value), advance_by}
   end
 
-  defp put_step_hash(other, _key, _hash), do: other
+  defp put_step_field(other, _key, _value), do: other
 
   defp same_activity?(%{mfa: {mod, fun, _}}, %{mfa: {mod, fun, _}}), do: :ok
   defp same_activity?(%{seq: seq}, _next), do: {:error, {:activity_mfa_mismatch, seq}}

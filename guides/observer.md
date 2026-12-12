@@ -27,6 +27,10 @@ authorization logic; the host application owns access control. The optional
 `on_mount:` hooks run in the LiveView session as well as on reconnects. Use
 them to enforce the same admin access as the HTTP pipeline.
 
+On a dedicated, authenticated admin host, mount `continuum_observer "/"`
+in the root scope to serve runs at `/`, run details at `/runs/:id`, schedules
+at `/schedules` and operational health at `/health`.
+
 ## Limit what an operator can see and do
 
 An unrestricted mount is for instance administrators. The selector lists

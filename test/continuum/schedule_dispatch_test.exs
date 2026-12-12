@@ -25,9 +25,13 @@ defmodule Continuum.ScheduleDispatchTest do
         SQLiteCase.reset!()
     end
 
+    %{opts: start_runtime(__MODULE__, repo), due: DateTime.add(DateTime.utc_now(), -1, :second)}
+  end
+
+  defp start_runtime(name, repo) do
     children =
       Continuum.children(
-        name: __MODULE__,
+        name: name,
         repo: repo,
         recovery: false,
         dispatcher: false,
@@ -39,14 +43,78 @@ defmodule Continuum.ScheduleDispatchTest do
       )
 
     start_supervised!(%{
-      id: __MODULE__,
+      id: name,
       start: {Supervisor, :start_link, [children, [strategy: :one_for_one]]},
       type: :supervisor
     })
 
-    instance = Instance.lookup(__MODULE__)
+    instance = Instance.lookup(name)
     on_exit(fn -> Instance.register(%{instance | repo: nil}) end)
-    %{opts: [instance: instance], due: DateTime.add(DateTime.utc_now(), -1, :second)}
+    [instance: instance]
+  end
+
+  test "a drained runner leaves due schedules and recurring cursors untouched", %{
+    repo: repo,
+    opts: opts,
+    due: due
+  } do
+    {:ok, id} = Continuum.schedule_at(Flow, :work, due, opts)
+
+    {:ok, recurring} =
+      Continuum.schedule_every(
+        Flow,
+        :repeat,
+        60_000,
+        [starts_at: due, missed: :catch_up, overlap: :allow] ++ opts
+      )
+
+    original = repo.get!(Schedule, id)
+    {:ok, definition} = Schedules.get_recurring(recurring, opts)
+    assert {:ok, _} = Continuum.drain(opts)
+    assert {:ok, 0} = ScheduleRunner.dispatch_once(opts)
+    assert repo.get!(Schedule, id) == original
+    assert {:ok, ^definition} = Schedules.get_recurring(recurring, opts)
+    assert repo.aggregate(Schedule, :count) == 1
+    refute repo.exists?(Run)
+  end
+
+  test "draining after a claim hands its final attempt to a ready runner without backoff", %{
+    repo: repo,
+    opts: opts,
+    due: due
+  } do
+    {:ok, id} = Continuum.schedule_at(Flow, :work, due, opts)
+    query = from(s in Schedule, where: s.id == ^id)
+    repo.update_all(query, set: [attempt: 11, last_error: "prior failure"])
+    original = repo.get!(Schedule, id)
+    delayed = stall_claim(id, 12, opts)
+    assert {:ok, _} = Continuum.drain(opts)
+    resume_claim(delayed, id)
+
+    assert repo.get!(Schedule, id) == original
+    refute_received {:schedule, ^id, _, 12}
+    peer = start_runtime(__MODULE__.Peer, repo)
+    assert {:ok, 1} = ScheduleRunner.dispatch_once(peer)
+    assert {:ok, %{state: :started, attempt: 12, last_error: nil}} = Schedules.get(id, opts)
+    assert {:ok, %{result: :work}} = Continuum.await(original.run_id, 5_000, peer)
+  end
+
+  test "a draining stale runner cannot give back a reclaimed attempt", %{
+    repo: repo,
+    opts: opts,
+    due: due
+  } do
+    {:ok, id} = Continuum.schedule_at(Flow, :work, due, opts)
+    delayed = stall_claim(id, 1, opts)
+    query = from(s in Schedule, where: s.id == ^id)
+    repo.update_all(query, set: [claimed_at: DateTime.add(due, -60, :second)])
+    peer = start_runtime(__MODULE__.Peer, repo)
+    current = stall_claim(id, 2, peer)
+    assert {:ok, _} = Continuum.drain(opts)
+    resume_claim(delayed, id)
+    assert {:ok, %{state: :starting, attempt: 2, run_id: run_id}} = Schedules.get(id, opts)
+    resume_claim(current, id)
+    assert {:ok, %{result: :work}} = Continuum.await(run_id, 5_000, peer)
   end
 
   test "a crash after run insertion converges only on the matching occurrence", %{
@@ -209,6 +277,7 @@ defmodule Continuum.ScheduleDispatchTest do
   defp stall_claim(id, attempt, opts) do
     test = self()
     handler = make_ref()
+    instance = opts[:instance].name
 
     events =
       for event <- [:claimed, :started, :retried, :failed], do: [:continuum, :schedule, event]
@@ -217,7 +286,10 @@ defmodule Continuum.ScheduleDispatchTest do
       handler,
       events,
       fn
-        [:continuum, :schedule, :claimed], _, %{schedule_id: ^id, attempt: ^attempt}, _ ->
+        [:continuum, :schedule, :claimed],
+        _,
+        %{instance: ^instance, schedule_id: ^id, attempt: ^attempt},
+        _ ->
           send(test, {:claimed, id})
 
           receive do

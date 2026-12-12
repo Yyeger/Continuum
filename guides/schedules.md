@@ -21,6 +21,12 @@ delayed attempt cannot create a run or change the newer attempt's outcome.
 UTC timestamps may use whole seconds, milliseconds or microseconds. Continuum
 pads missing fractional digits when writing the schedule.
 
+When you call `Continuum.drain/1`, that runtime stops polling for due starts
+and generating recurring occurrences. If a drain prevents a claimed start,
+the runner makes it immediately available to another runtime with the same
+due time and retry budget. The definition's missed-occurrence policy still
+applies when polling resumes.
+
 If you supply `:run_id`, choose a fresh UUID. The runner verifies the occurrence's
 ingress key, namespace, workflow version and input before accepting an existing
 run after a crash. A conflicting run ID or a key reserved by another run fails
@@ -176,9 +182,10 @@ respectively in an error tuple.
   rules. Backfills also calculate slots with current rules. An offset revision
   can therefore give a historical wall time a new UTC identity. Preview the
   range before executing it.
-- **Missing timezone data** prevents creation. If a node later loses a zone,
-  it pauses affected definitions and records `last_error`, preserving the
-  cursor. Restore timezone support on all nodes and resume the definition.
+- **Missing timezone data** prevents creation. If a timezone lookup fails
+  during generation, including a check for a repeated local minute, the runner
+  pauses the affected definition and records `last_error`. Its UTC cursor
+  stays in place. Restore timezone support on all nodes and resume the definition.
 - **Downtime and overlap** use the same required policies and budgets as
   interval scheduling. Each occurrence is unique by definition ID and UTC
   instant. Coalescing chooses the latest due instant directly. Overlap skips

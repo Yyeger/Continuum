@@ -22,7 +22,7 @@ defmodule Continuum.Runtime.Journal.Postgres do
 
   require Logger
 
-  alias Continuum.Runtime.{Instance, JournalError, Snapshotter, SQL}
+  alias Continuum.Runtime.{Instance, Journal.RetryHistory, JournalError, Snapshotter, SQL}
 
   alias Continuum.Schema.{
     ActivityAttempt,
@@ -112,7 +112,7 @@ defmodule Continuum.Runtime.Journal.Postgres do
 
       case reserve_ingress_key(namespace, workflow, key, run_id) do
         :ok ->
-          case repo().insert(changeset) do
+          case insert_incarnation(changeset) do
             {:ok, _run} -> {:ok, %{run_id: run_id, status: :enqueued}}
             {:error, reason} -> {:error, reason}
           end
@@ -123,12 +123,29 @@ defmodule Continuum.Runtime.Journal.Postgres do
     end)
   end
 
+  # Inserting first serializes with deletion of an old row with this ID.
+  # After a concurrent archive commits, a fresh read still sees the surviving
+  # root handle or predecessor link. Roll the entire start back on conflict.
+  defp insert_incarnation(changeset) do
+    with {:ok, run} <- repo().insert(changeset) do
+      references =
+        from(r in Run,
+          where: r.id != ^run.id,
+          where:
+            r.correlation_id == ^run.id or r.continued_from_run_id == ^run.id or
+              r.parent_run_id == ^run.id
+        )
+
+      if repo().exists?(references), do: {:error, :already_exists}, else: {:ok, run}
+    end
+  end
+
   defp insert_run(changeset, run_id, workflow, namespace, idempotency_key) do
     result =
       transaction(fn ->
         reserve_ingress_key!(namespace, workflow, idempotency_key, run_id)
 
-        case repo().insert(changeset) do
+        case insert_incarnation(changeset) do
           {:ok, _run} -> :ok
           {:error, reason} -> repo().rollback(reason)
         end
@@ -161,7 +178,7 @@ defmodule Continuum.Runtime.Journal.Postgres do
         reserve_ingress_key!(namespace, workflow, idempotency_key, run_id)
 
         with {:ok, _run} <-
-               repo().insert(Ecto.Changeset.change(changeset, %{lease_owner: owner})),
+               insert_incarnation(Ecto.Changeset.change(changeset, %{lease_owner: owner})),
              {:ok, token} <- lease_fresh_run(run_id, ttl_seconds) do
           token
         else
@@ -584,7 +601,7 @@ defmodule Continuum.Runtime.Journal.Postgres do
             inserted_at: now
           })
 
-        with {:ok, _child} <- repo().insert(child_changeset),
+        with {:ok, _child} <- insert_incarnation(child_changeset),
              {:ok, _event} <- repo().insert(event_changeset) do
           :ok
         else
@@ -663,9 +680,9 @@ defmodule Continuum.Runtime.Journal.Postgres do
   defp await_child_terminal_with_repo!(parent_run_id, child_run_id, command_id, seq, lease_token) do
     result =
       transaction(fn ->
-        lock_and_validate_run!(parent_run_id, lease_token)
+        parent = lock_and_load_run!(parent_run_id, lease_token)
 
-        case child_terminal_state(child_run_id) do
+        case child_terminal_state(parent, child_run_id, seq) do
           {:completed, child_result} ->
             event = %{
               type: :child_completed,
@@ -712,16 +729,22 @@ defmodule Continuum.Runtime.Journal.Postgres do
     end
   end
 
-  defp child_terminal_state(child_run_id) do
+  defp child_terminal_state(parent, child_run_id, seq) do
     # Follow a `continue_as_new` chain forward to its terminal run so a parent
     # never sees an intermediate `{:continued, _}` marker as the child result.
     terminal_id = follow_continued_chain(child_run_id)
 
     case repo().one(
-           from(r in Run, where: r.id == ^terminal_id, select: {r.state, r.result, r.error})
+           from(r in Run,
+             where: r.id == ^terminal_id and r.parent_run_id == ^parent.id,
+             select: {r.state, r.result, r.error}
+           )
          ) do
       nil ->
-        :pending
+        case RetryHistory.recorded_outcome(repo(), parent, child_run_id, seq) do
+          {:ok, outcome} -> outcome
+          {:error, reason} -> repo().rollback(reason)
+        end
 
       {"completed", result, _error} ->
         # The parent lock prevents another continuation while the child
@@ -868,7 +891,7 @@ defmodule Continuum.Runtime.Journal.Postgres do
               |> stamp_sqlite_defaults([:started_at])
 
             with {:ok, _event} <- repo().insert(event_changeset),
-                 {:ok, _next} <- repo().insert(next_changeset),
+                 {:ok, _next} <- insert_incarnation(next_changeset),
                  :ok <-
                    cas_update_run(run_id, lease_token, %{
                      state: "completed",
@@ -1202,72 +1225,6 @@ defmodule Continuum.Runtime.Journal.Postgres do
     end)
   end
 
-  # Both preview and execution must see the same replay tail. The executing
-  # transaction also holds the parent lock used by pruning and archival.
-  @doc false
-  def validate_retry_history(repo, task, lock? \\ false) do
-    failure_seq = task.seq + 1
-
-    query =
-      from(e in Event,
-        where: e.run_id == ^task.run_id and e.seq == ^failure_seq,
-        select: e.event_type
-      )
-
-    terminal = repo.one(if lock?, do: SQL.for_update(query, repo), else: query)
-    max_seq = repo.one(from(e in Event, where: e.run_id == ^task.run_id, select: max(e.seq)))
-
-    if terminal == "activity_failed" and max_seq == failure_seq,
-      do: validate_retry_children(repo, task.run_id),
-      else: {:error, :failure_not_replay_tail}
-  end
-
-  # Replay already has the outcome of every child whose terminal event was
-  # journaled by this parent. For all other starts it may still need the
-  # child row. A surviving continuation retains the original correlation ID
-  # even if its earlier cycles have been archived.
-  defp validate_retry_children(repo, parent_id) do
-    pending =
-      from(e in Event,
-        where: e.run_id == ^parent_id,
-        where: e.event_type in ~w(child_started child_completed child_failed child_cancelled),
-        order_by: e.seq,
-        select: {e.event_type, e.payload}
-      )
-      |> repo.all()
-      |> Enum.reduce_while(MapSet.new(), &track_retry_child/2)
-
-    cond do
-      pending == :invalid -> {:error, :invalid_child_history}
-      MapSet.size(pending) == 0 -> :ok
-      true -> check_child_chains(repo, parent_id, pending)
-    end
-  end
-
-  defp track_retry_child({type, payload}, pending) do
-    case DurableTerm.decode(payload) do
-      {:ok, %{child_run_id: id}} when is_binary(id) ->
-        if type == "child_started",
-          do: {:cont, MapSet.put(pending, id)},
-          else: {:cont, MapSet.delete(pending, id)}
-
-      _ ->
-        {:halt, :invalid}
-    end
-  end
-
-  defp check_child_chains(repo, parent_id, pending) do
-    available =
-      from(r in Run,
-        where: r.parent_run_id == ^parent_id,
-        select: {r.correlation_id, r.id}
-      )
-      |> repo.all()
-      |> MapSet.new(fn {root, id} -> root || id end)
-
-    if MapSet.subset?(pending, available), do: :ok, else: {:error, :missing_child_history}
-  end
-
   defp retry_discarded_activity_with_repo!(task_id, policy, operator, reason) do
     result =
       transaction(fn ->
@@ -1302,10 +1259,11 @@ defmodule Continuum.Runtime.Journal.Postgres do
           true -> :ok
         end
 
-        case validate_retry_history(repo(), task, true) do
-          :ok -> :ok
-          {:error, reason} -> repo().rollback(reason)
-        end
+        prefix =
+          case RetryHistory.validate(repo(), run, task, true) do
+            {:ok, prefix} -> prefix
+            {:error, reason} -> repo().rollback(reason)
+          end
 
         successor_id = Ecto.UUID.generate()
         retry_seq = task.seq + 2
@@ -1384,6 +1342,8 @@ defmodule Continuum.Runtime.Journal.Postgres do
         repo().delete_all(
           from(s in Snapshot, where: s.run_id == ^task.run_id and s.through_seq >= ^task.seq)
         )
+
+        if prefix, do: take_snapshot_with_repo!(prefix)
 
         {1, _} =
           repo().update_all(
@@ -1468,18 +1428,20 @@ defmodule Continuum.Runtime.Journal.Postgres do
     end
   end
 
-  def cancel_run!(%Instance{} = instance, run_id, lease_token) do
-    with_repo(instance, fn -> cancel_run_with_instance!(run_id, lease_token, instance) end)
+  def cancel_run!(%Instance{} = instance, run_id, lease_token, namespace \\ nil) do
+    with_repo(instance, fn ->
+      cancel_run_with_instance!(run_id, lease_token, instance, namespace)
+    end)
   end
 
-  defp cancel_run_with_instance!(run_id, lease_token, instance) do
+  defp cancel_run_with_instance!(run_id, lease_token, instance, namespace) do
     result =
       transaction(fn ->
         # Same lock order as the cascade (parent before child): take our own
         # parent's row lock first so cancel and child-completion cannot
         # deadlock AB-BA.
         lock_parent_first(run_id)
-        lock_and_validate_active_run!(run_id, lease_token)
+        lock_and_validate_active_run!(run_id, lease_token, namespace)
 
         repo().update_all(
           from(t in ActivityTask,
@@ -1540,6 +1502,9 @@ defmodule Continuum.Runtime.Journal.Postgres do
 
         wake_parent(instance, parent_run_id)
         :ok
+
+      {:error, :not_found} ->
+        {:error, :not_found}
 
       {:error, reason} ->
         raise JournalError, op: :cancel_run!, reason: reason
@@ -1663,6 +1628,8 @@ defmodule Continuum.Runtime.Journal.Postgres do
     repo().all(
       for_update(
         from(r in Run,
+          join: parent in Run,
+          on: parent.id == r.parent_run_id and parent.namespace == r.namespace,
           where: r.parent_run_id in ^parent_ids,
           order_by: r.id,
           select: r.id
@@ -1672,18 +1639,23 @@ defmodule Continuum.Runtime.Journal.Postgres do
   end
 
   defp maybe_wake_parent(run_id) do
-    case repo().one(from(r in Run, where: r.id == ^run_id, select: r.parent_run_id)) do
-      nil ->
+    case repo().one(
+           from(r in Run, where: r.id == ^run_id, select: {r.parent_run_id, r.namespace})
+         ) do
+      {nil, _} ->
         nil
 
-      parent_run_id ->
-        repo().update_all(
-          from(r in Run, where: r.id == ^parent_run_id),
-          set: [next_wakeup_at: DateTime.utc_now() |> DateTime.truncate(:microsecond)]
-        )
+      {parent_run_id, namespace} ->
+        {updated, _} =
+          repo().update_all(
+            from(r in Run, where: r.id == ^parent_run_id and r.namespace == ^namespace),
+            set: [next_wakeup_at: DateTime.utc_now() |> DateTime.truncate(:microsecond)]
+          )
 
-        notify("continuum_run_wake", parent_run_id)
-        parent_run_id
+        if updated == 1 do
+          notify("continuum_run_wake", parent_run_id)
+          parent_run_id
+        end
     end
   end
 
@@ -1888,7 +1860,7 @@ defmodule Continuum.Runtime.Journal.Postgres do
         # Lock while walking the chain. If a concurrent continue_as_new wins,
         # this waits, sees the completed predecessor, and re-locks the
         # successor; if delivery wins, the later continue migrates the signal.
-        case lock_signal_delivery_tip(run_id) do
+        case lock_signal_delivery_tip(run_id, opts[:namespace]) do
           %Run{state: state} when state not in ["running", "suspended"] ->
             repo().rollback(:run_terminal)
 
@@ -1975,18 +1947,21 @@ defmodule Continuum.Runtime.Journal.Postgres do
           "expected :delivery_id to be a non-empty binary of at most 255 bytes, got: #{inspect(other)}"
   end
 
-  defp lock_signal_delivery_tip(run_id) do
+  defp lock_signal_delivery_tip(run_id, namespace) do
     case repo().one(for_update(from(r in Run, where: r.id == ^run_id))) do
       nil ->
         case follow_continued_chain(run_id) do
           ^run_id -> repo().rollback(:not_found)
-          archived_tip -> lock_signal_delivery_tip(archived_tip)
+          archived_tip -> lock_signal_delivery_tip(archived_tip, namespace)
         end
+
+      %Run{namespace: current} when not is_nil(namespace) and current != namespace ->
+        repo().rollback(:not_found)
 
       %Run{state: "completed"} = run ->
         case follow_continued_chain(run_id) do
           ^run_id -> run
-          successor -> lock_signal_delivery_tip(successor)
+          successor -> lock_signal_delivery_tip(successor, namespace)
         end
 
       %Run{} = run ->
@@ -2172,10 +2147,16 @@ defmodule Continuum.Runtime.Journal.Postgres do
   defp activity_module_key(module) when is_atom(module), do: Atom.to_string(module)
   defp activity_module_key(module) when is_binary(module), do: module
 
-  defp lock_and_validate_active_run!(run_id, lease_token) do
+  defp lock_and_validate_active_run!(run_id, lease_token, namespace \\ nil) do
     run = repo().one(for_update(from(r in Run, where: r.id == ^run_id)))
 
     case run do
+      nil when not is_nil(namespace) ->
+        repo().rollback(:not_found)
+
+      %Run{namespace: current} when not is_nil(namespace) and current != namespace ->
+        repo().rollback(:not_found)
+
       nil ->
         repo().rollback({:run_not_found, run_id})
 
@@ -2530,12 +2511,13 @@ defmodule Continuum.Runtime.Journal.Postgres do
     |> Enum.map(&decode_event/1)
   end
 
-  defp latest_snapshot(run_id) do
+  @doc false
+  def latest_snapshot(run_id, repo \\ repo()) do
     # Newest *decodable* snapshot, not newest overall: in a mixed-version
     # rolling deploy a newer node may have written a format this release
     # cannot decode. Skipping it degrades to an older snapshot or full event
-    # replay (events are never pruned) instead of a crash/reclaim loop.
-    repo().one(
+    # replay instead of a crash/reclaim loop.
+    repo.one(
       from(s in Snapshot,
         where:
           s.run_id == ^run_id and
@@ -2751,12 +2733,14 @@ defmodule Continuum.Runtime.Journal.Postgres do
   end
 
   @impl true
-  def get_run(%Instance{} = instance, run_id) do
-    with_repo(instance, fn -> get_run_with_repo(run_id) end)
+  def get_run(%Instance{} = instance, run_id, namespace \\ nil) do
+    query = from(r in Run, where: r.id == ^run_id)
+    query = if namespace, do: where(query, [r], r.namespace == ^namespace), else: query
+    with_repo(instance, fn -> get_run_with_repo(query) end)
   end
 
-  defp get_run_with_repo(run_id) do
-    case repo().one(from(r in Run, where: r.id == ^run_id)) do
+  defp get_run_with_repo(query) do
+    case repo().one(query) do
       nil -> nil
       run -> decode_run(run)
     end

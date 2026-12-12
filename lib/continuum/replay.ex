@@ -187,14 +187,27 @@ defmodule Continuum.Replay do
 
     try do
       outcome = execute(workflow_module, input, history)
-      if is_nil(ctx.query_name), do: outcome, else: query_answer(outcome)
+      if is_nil(ctx.query_name), do: outcome, else: query_answer(outcome, opts[:query_state])
     after
       Context.clear()
     end
   end
 
-  defp query_answer({:error, _} = error), do: error
-  defp query_answer(_outcome), do: Context.get().query_answer || {:error, :query_not_found}
+  # A contiguous prefix can still be missing its entire tail. Completed and
+  # failed runs cannot have stopped at a pending effect. Cancellation can
+  # interrupt a recorded wait, but a missing command cannot prove that wait.
+  defp query_answer({:suspended, _}, state)
+       when state in [:completed, "completed", :failed, "failed"],
+       do: {:error, :incomplete_history}
+
+  defp query_answer({:suspended, {:history_exhausted, _}}, state)
+       when state in [:cancelled, "cancelled"],
+       do: {:error, :incomplete_history}
+
+  defp query_answer({:error, _} = error, _state), do: error
+
+  defp query_answer(_outcome, _state),
+    do: Context.get().query_answer || {:error, :query_not_found}
 
   defp execute(workflow_module, input, history) do
     result = workflow_module.run(input)

@@ -35,6 +35,22 @@ defmodule Continuum.SQLite.JournalTest do
     assert Instance.journal(instance) == SQLite
   end
 
+  test "a stale namespace cannot signal, claim, or cancel a replacement", %{instance: instance} do
+    id = Ecto.UUID.generate()
+    :ok = SQLite.start_run(instance, id, Flow, %{}, namespace: "tenant-b")
+
+    assert {:error, :not_found} =
+             SQLite.deliver_signal!(instance, id, :approved, true, namespace: "tenant-a")
+
+    assert {:error, :not_acquired} =
+             Continuum.Runtime.Lease.acquire(id, repo: SQLiteRepo, namespace: "tenant-a")
+
+    assert {:error, :not_found} = SQLite.cancel_run!(instance, id, nil, "tenant-a")
+    assert %{state: "running", lease_token: nil, next_wakeup_at: nil} = SQLiteRepo.get!(Run, id)
+    refute SQLiteRepo.exists?(Signal)
+    assert :ok = Continuum.cancel(id, instance: instance, namespace: "tenant-b")
+  end
+
   describe "runs" do
     test "start, read, complete, and fail", %{instance: instance} do
       completed = Ecto.UUID.generate()

@@ -17,7 +17,7 @@ defmodule Continuum.ActivityOperations do
   import Ecto.Query
 
   alias Continuum.{Activity.Policy, DurableTerm}
-  alias Continuum.Runtime.{Instance, Journal.Postgres, SQL}
+  alias Continuum.Runtime.{Instance, Journal.Postgres, Journal.RetryHistory, SQL}
   alias Continuum.Schema.{ActivityAttempt, ActivityOperation, ActivityTask, Run}
 
   @type classification :: :retryable | :non_retryable
@@ -130,14 +130,15 @@ defmodule Continuum.ActivityOperations do
   @doc """
   Appends and schedules a manual retry with a validated replacement policy.
   Dry-run by default. Returns `{:error, :missing_child_history}` if an
-  unawaited child has already been pruned.
+  unawaited child has already been pruned. A missing replay prefix without a
+  usable snapshot returns `{:error, :incomplete_retry_history}`.
   """
   @spec retry(binary(), keyword()) :: {:ok, map()} | {:error, term()}
   def retry(task_id, opts \\ []) when is_binary(task_id) do
     with {:ok, instance} <- repo_instance(opts),
          {:ok, operator, reason} <- audit_identity(opts),
          %ActivityTask{} = task <- instance.repo.get(ActivityTask, task_id),
-         :ok <- ensure_retryable(instance.repo, task),
+         {:ok, _prefix} <- ensure_retryable(instance.repo, task),
          {:ok, policy} <- retry_policy(task, opts) do
       plan =
         operation_plan(task, :manual_retry, operator, reason, :retryable)
@@ -235,7 +236,7 @@ defmodule Continuum.ActivityOperations do
         {:error, :already_retried}
 
       true ->
-        Postgres.validate_retry_history(repo, task)
+        RetryHistory.validate(repo, run, task)
     end
   end
 

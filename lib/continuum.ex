@@ -414,6 +414,8 @@ defmodule Continuum do
   @doc """
   Replay one physical run read-only and return its last `set_query/2` value.
   Returns `{:error, :query_not_found}` when replay has not reached that name.
+  Returns `{:error, :incomplete_history}` for a gap in history or when
+  replay of a completed run stops at a pending effect.
   Uses the stored version, stops at pending effects and never follows a
   continuation. The caller must authorize access to the returned business data.
 

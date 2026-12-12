@@ -150,15 +150,15 @@ defmodule Continuum.RecurringSchedules.Cron do
   end
 
   defp seek(rule, bound, direction) do
-    case lookup(fn -> DateTime.shift_zone(bound, rule.zone, rule.database) end) do
-      {:ok, local} -> seek_local(rule, local, bound, direction)
+    with {:ok, local} <- lookup(fn -> DateTime.shift_zone(bound, rule.zone, rule.database) end),
+         {:ok, threshold} <- first_minute(local, direction, rule.database) do
+      seek_local(rule, DateTime.to_date(local), bound, direction, threshold)
+    else
       {:error, reason} -> {:error, {:invalid_time_zone, reason}}
     end
   end
 
-  defp seek_local(rule, local, bound, direction) do
-    date = DateTime.to_date(local)
-    threshold = first_minute(local, direction, rule.database)
+  defp seek_local(rule, date, bound, direction, threshold) do
     step = if direction == :forward, do: 1, else: -1
 
     rule = %{
@@ -202,12 +202,13 @@ defmodule Continuum.RecurringSchedules.Cron do
     case lookup(fn ->
            DateTime.from_naive(DateTime.to_naive(local), local.time_zone, database)
          end) do
-      {:ambiguous, _, _} -> 24 * 60 - 1
-      _ -> local.hour * 60 + local.minute
+      {:ambiguous, _, _} -> {:ok, 24 * 60 - 1}
+      {:error, _} = error -> error
+      _ -> {:ok, local.hour * 60 + local.minute}
     end
   end
 
-  defp first_minute(local, :forward, _), do: local.hour * 60 + local.minute
+  defp first_minute(local, :forward, _), do: {:ok, local.hour * 60 + local.minute}
 
   defp matching_day?(date, rule) do
     day? = date.day in rule.days

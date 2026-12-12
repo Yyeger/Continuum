@@ -53,6 +53,26 @@ defmodule Continuum.ObserverLiveTest do
     assert html =~ run_id
   end
 
+  test "a root mount keeps links and namespace patches on the local host" do
+    {:ok, id} = Continuum.Test.start_postgres(SideEffectFlow, %{value: 7}, namespace: "retail")
+    assert {:ok, _} = await_postgres(id)
+
+    {:ok, runs, _} = live(build_conn(), "/")
+    runs |> form("#co-namespace", namespace: "retail") |> render_change()
+    assert_patch(runs, "/?namespace=retail")
+    assert has_element?(runs, ~s(a[href="/runs/#{id}"]))
+    assert has_element?(runs, ~s(a[href="/schedules?namespace=retail"]))
+    assert has_element?(runs, ~s(a[href="/health"]))
+
+    {:ok, detail, _} = live(build_conn(), "/runs/#{id}")
+    assert has_element?(detail, ~s(a[href="/?namespace=retail"]))
+    {:ok, schedules, _} = live(build_conn(), "/schedules")
+    schedules |> form("#co-namespace", namespace: "retail") |> render_change()
+    assert_patch(schedules, "/schedules?namespace=retail")
+    {:ok, health, _} = live(build_conn(), "/health")
+    assert has_element?(health, ~s(a[href="/"]))
+  end
+
   test "health panel renders the shared operational report" do
     {:ok, _view, html} = live(build_conn(), "/continuum/health")
 

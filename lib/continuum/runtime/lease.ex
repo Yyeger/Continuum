@@ -41,14 +41,15 @@ defmodule Continuum.Runtime.Lease do
   @doc """
   Acquire a lease for a running or suspended run.
 
-  Returns `{:error, :not_acquired}` when another owner still holds the lease.
+  Returns `{:error, :not_acquired}` when another owner still holds the lease
+  or the run does not match the optional `:namespace` precondition.
   """
   @spec acquire(binary(), keyword()) :: {:ok, t()} | {:error, term()}
   def acquire(run_id, opts \\ []) do
     owner = Keyword.get_lazy(opts, :owner, &owner/0)
     ttl_seconds = Keyword.get(opts, :ttl_seconds, @default_ttl_seconds)
 
-    case acquire_row(repo(opts), run_id, owner, ttl_seconds) do
+    case acquire_row(repo(opts), run_id, owner, ttl_seconds, opts[:namespace]) do
       {:ok, [token, cancel_requested_at]} ->
         Telemetry.execute([:continuum, :lease, :acquired], %{}, %{
           run_id: run_id,
@@ -69,14 +70,14 @@ defmodule Continuum.Runtime.Lease do
     end
   end
 
-  defp acquire_row(repo, run_id, owner, ttl_seconds) do
+  defp acquire_row(repo, run_id, owner, ttl_seconds, namespace) do
     case SQL.dialect(repo) do
-      :postgres -> acquire_row_postgres(repo, run_id, owner, ttl_seconds)
-      :sqlite -> acquire_row_sqlite(repo, run_id, owner, ttl_seconds)
+      :postgres -> acquire_row_postgres(repo, run_id, owner, ttl_seconds, namespace)
+      :sqlite -> acquire_row_sqlite(repo, run_id, owner, ttl_seconds, namespace)
     end
   end
 
-  defp acquire_row_postgres(repo, run_id, owner, ttl_seconds) do
+  defp acquire_row_postgres(repo, run_id, owner, ttl_seconds, namespace) do
     sql = """
     UPDATE continuum_runs
     SET lease_owner = $1,
@@ -85,12 +86,13 @@ defmodule Continuum.Runtime.Lease do
         lease_heartbeat_at = clock_timestamp(),
         lease_expires_at = now() + make_interval(secs => $2)
     WHERE id = $3::text::uuid
+      AND ($4::text IS NULL OR namespace = $4)
       AND state IN ('running', 'suspended')
       AND (lease_owner IS NULL OR lease_expires_at < now())
     RETURNING lease_token, cancel_requested_at
     """
 
-    case repo.query(sql, [owner, ttl_seconds, run_id]) do
+    case repo.query(sql, [owner, ttl_seconds, run_id, namespace]) do
       {:ok, %{rows: [row]}} -> {:ok, row}
       {:ok, %{rows: []}} -> {:error, :not_acquired}
       {:error, reason} -> {:error, reason}
@@ -99,7 +101,7 @@ defmodule Continuum.Runtime.Lease do
 
   # The token is allocated only after the CAS matched, in the same writer
   # transaction, so a refused acquisition leaves the counter untouched.
-  defp acquire_row_sqlite(repo, run_id, owner, ttl_seconds) do
+  defp acquire_row_sqlite(repo, run_id, owner, ttl_seconds, namespace) do
     now = SQL.utc_now()
 
     SQL.transaction(repo, fn ->
@@ -108,10 +110,11 @@ defmodule Continuum.Runtime.Lease do
           """
           SELECT 1 FROM continuum_runs
           WHERE id = ?1
+            AND (?3 IS NULL OR namespace = ?3)
             AND state IN ('running', 'suspended')
             AND (lease_owner IS NULL OR lease_expires_at < ?2)
           """,
-          [run_id, SQL.timestamp(repo, now)]
+          [run_id, SQL.timestamp(repo, now), namespace]
         )
 
       case claimable do

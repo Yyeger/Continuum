@@ -1,6 +1,7 @@
 defmodule Continuum.NamespacePreconditionTest do
   use Continuum.Test.DataCase, async: false
 
+  alias Continuum.Runtime.{Instance, Lease}
   alias Continuum.Runtime.Journal.{InMemory, Postgres}
   alias Continuum.Schema.{Event, Run, Signal}
 
@@ -10,6 +11,38 @@ defmodule Continuum.NamespacePreconditionTest do
     def run(_input) do
       approved = await(signal(:approved))
       {:ok, approved}
+    end
+  end
+
+  # Interleave a replacement immediately after an authorized read, without
+  # sleeping or relying on a particular process winning a database race.
+  defmodule RacingRepo do
+    defdelegate query(sql, params), to: Repo
+    defdelegate transaction(fun, opts), to: Repo
+    defdelegate in_transaction?(), to: Repo
+    defdelegate rollback(reason), to: Repo
+
+    def after_read(number, action) do
+      Process.put(__MODULE__, {number, action})
+      %{Instance.default() | repo: __MODULE__}
+    end
+
+    def one(query) do
+      row = Repo.one(query)
+
+      case Process.get(__MODULE__) do
+        {1, action} ->
+          Process.delete(__MODULE__)
+          action.()
+
+        {number, action} ->
+          Process.put(__MODULE__, {number - 1, action})
+
+        nil ->
+          :ok
+      end
+
+      row
     end
   end
 
@@ -73,6 +106,104 @@ defmodule Continuum.NamespacePreconditionTest do
 
     assert :ok = Continuum.cancel(run_id, journal: Postgres, namespace: "tenant-a")
     assert Repo.get!(Run, run_id).state == "cancelled"
+  end
+
+  test "a replacement after contract lookup cannot receive a signal or a wakeup" do
+    for delivery <- [:ordinary, :unique] do
+      id = start_unleased()
+      instance = RacingRepo.after_read(2, fn -> replace_run(id) end)
+      opts = [instance: instance, journal: Postgres, namespace: "tenant-a"]
+
+      result =
+        case delivery do
+          :ordinary -> Continuum.signal(id, :approved, :private, opts)
+          :unique -> Continuum.signal_unique(id, :approved, :private, "delivery", opts)
+        end
+
+      assert {:error, :not_found} = result
+      assert %{namespace: "tenant-b", next_wakeup_at: nil} = Repo.get!(Run, id)
+      refute Repo.exists?(Signal)
+    end
+  end
+
+  test "guarded cancellation cannot acquire a replacement lease or record a pending request" do
+    for stage <- [:acquire, :request] do
+      id = start_unleased()
+
+      if stage == :request do
+        assert {:ok, _} = Lease.acquire(id, repo: Repo, owner: "unreachable")
+      end
+
+      # For an unreachable owner the second read classifies the failed lease
+      # acquisition just before the cancellation request is recorded.
+      read = if stage == :acquire, do: 1, else: 2
+      instance = RacingRepo.after_read(read, fn -> replace_run(id) end)
+
+      assert {:error, :not_found} =
+               Continuum.cancel(id, instance: instance, journal: Postgres, namespace: "tenant-a")
+
+      assert %{
+               namespace: "tenant-b",
+               state: "running",
+               lease_token: nil,
+               cancel_requested_at: nil
+             } =
+               Repo.get!(Run, id)
+    end
+  end
+
+  test "a stale local cancellation cannot stop the engine registered for the replacement" do
+    id = start_unleased()
+
+    instance =
+      RacingRepo.after_read(1, fn ->
+        Repo.delete!(Repo.get!(Run, id))
+
+        {:ok, ^id} =
+          Continuum.start(ApprovalFlow, %{}, journal: Postgres, namespace: "tenant-b", run_id: id)
+      end)
+
+    assert {:error, :not_found} =
+             Continuum.cancel(id, instance: instance, journal: Postgres, namespace: "tenant-a")
+
+    assert [{pid, _}] = Registry.lookup(Continuum.Runtime.Registry, id)
+    assert Process.alive?(pid)
+
+    assert_eventually(fn ->
+      match?(%{namespace: "tenant-b", state: "suspended"}, Repo.get!(Run, id))
+    end)
+
+    assert :ok = Continuum.cancel(id, journal: Postgres, namespace: "tenant-b")
+  end
+
+  test "guarded await rechecks the journal after receiving a replacement's broadcast" do
+    id = start_unleased()
+
+    instance =
+      RacingRepo.after_read(2, fn ->
+        replace_run(id)
+        Postgres.complete!(Instance.default(), id, :private, nil)
+      end)
+
+    assert {:error, :not_found} =
+             Continuum.await(id, 1_000,
+               instance: instance,
+               journal: Postgres,
+               namespace: "tenant-a"
+             )
+
+    refute_received {:run_finished, ^id, _, _}
+  end
+
+  defp start_unleased do
+    id = Ecto.UUID.generate()
+    :ok = Postgres.start_run(Instance.default(), id, ApprovalFlow, %{}, namespace: "tenant-a")
+    id
+  end
+
+  defp replace_run(id) do
+    Repo.delete!(Repo.get!(Run, id))
+    :ok = Postgres.start_run(Instance.default(), id, ApprovalFlow, %{}, namespace: "tenant-b")
   end
 
   test "guards in-memory signal and await operations" do

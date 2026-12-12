@@ -14,6 +14,7 @@ defmodule Continuum.Runtime.Engine do
   require Logger
 
   alias Continuum.{Runtime.Context, Runtime.Instance, Runtime.Lease, Telemetry}
+  alias Continuum.Runtime.NamespacePrecondition
   import Continuum.Runtime.Journal, only: [is_durable_journal: 1]
 
   defstruct [
@@ -104,8 +105,7 @@ defmodule Continuum.Runtime.Engine do
     instance = Instance.lookup(Keyword.get(opts, :instance, Continuum))
     journal = Keyword.get(opts, :journal, Instance.journal(instance))
 
-    with {:ok, run_id} <-
-           Continuum.Runtime.NamespacePrecondition.resolve(instance, journal, run_id, opts) do
+    with {:ok, run_id} <- NamespacePrecondition.resolve(instance, journal, run_id, opts) do
       cancel_resolved(instance, run_id, opts)
     end
   end
@@ -117,14 +117,18 @@ defmodule Continuum.Runtime.Engine do
 
       pid ->
         try do
-          GenServer.call(pid, :cancel)
+          GenServer.call(pid, cancel_message(opts))
         catch
           # The engine stopped between whereis and the call (run just went
           # terminal) or died mid-cancel. Fall through to the durable path —
-          # mirroring cancel_remote/2 — instead of exiting the caller.
+          # mirroring cancel_remote/3 — instead of exiting the caller.
           :exit, _ -> cancel_without_local_engine(instance, run_id, opts)
         end
     end
+  end
+
+  defp cancel_message(opts) do
+    if namespace = opts[:namespace], do: {:cancel, namespace}, else: :cancel
   end
 
   # The engine may be healthy on another node, holding a live lease the
@@ -132,7 +136,7 @@ defmodule Continuum.Runtime.Engine do
   # group wake/2 uses — as a call, so the caller gets a real result — before
   # falling back to the durable lease-acquire path.
   defp cancel_without_local_engine(instance, run_id, opts) do
-    case cancel_remote(instance, run_id) do
+    case cancel_remote(instance, run_id, cancel_message(opts)) do
       {:ok, result} ->
         result
 
@@ -143,7 +147,7 @@ defmodule Continuum.Runtime.Engine do
             # reachable (partition, overload). Record the request with a plain
             # UPDATE — no lease needed — and the owning engine honors it on
             # its next lease heartbeat.
-            case request_cancel(instance, run_id) do
+            case request_cancel(instance, run_id, opts[:namespace]) do
               :ok -> error
               {:error, reason} -> {:error, reason}
             end
@@ -154,17 +158,17 @@ defmodule Continuum.Runtime.Engine do
     end
   end
 
-  defp request_cancel(instance, run_id) do
-    {sql, params} = cancel_request_statement(instance.repo, run_id)
+  defp request_cancel(instance, run_id, namespace) do
+    {sql, params} = cancel_request_statement(instance.repo, run_id, namespace)
 
     case instance.repo.query(sql, params) do
       {:ok, %{num_rows: 1}} -> :ok
-      {:ok, %{num_rows: 0}} -> classify_uncancelled_run(instance, run_id)
+      {:ok, %{num_rows: 0}} -> classify_uncancelled_run(instance, run_id, namespace)
       {:error, reason} -> {:error, reason}
     end
   end
 
-  defp cancel_request_statement(repo, run_id) do
+  defp cancel_request_statement(repo, run_id, namespace) do
     if Continuum.Runtime.SQL.sqlite?(repo) do
       now = Continuum.Runtime.SQL.timestamp(repo, Continuum.Runtime.SQL.utc_now())
 
@@ -172,32 +176,34 @@ defmodule Continuum.Runtime.Engine do
        UPDATE continuum_runs
        SET cancel_requested_at = ?2
        WHERE id = ?1
+         AND (?3 IS NULL OR namespace = ?3)
          AND state IN ('running', 'suspended')
-       """, [run_id, now]}
+       """, [run_id, now, namespace]}
     else
       {"""
        UPDATE continuum_runs
        SET cancel_requested_at = clock_timestamp()
        WHERE id = $1::text::uuid
+         AND ($2::text IS NULL OR namespace = $2)
          AND state IN ('running', 'suspended')
-       """, [run_id]}
+       """, [run_id, namespace]}
     end
   end
 
-  defp classify_uncancelled_run(instance, run_id) do
-    case Continuum.Runtime.Journal.Postgres.get_run(instance, run_id) do
+  defp classify_uncancelled_run(instance, run_id, namespace) do
+    case Continuum.Runtime.Journal.Postgres.get_run(instance, run_id, namespace) do
       nil -> {:error, :not_found}
       %{state: state} when state in [:running, :suspended] -> {:error, :owned_elsewhere}
       %{state: state} -> {:error, {:run_not_active, state}}
     end
   end
 
-  defp cancel_remote(instance, run_id) do
+  defp cancel_remote(instance, run_id, message) do
     instance
     |> pg_members(run_id)
     |> Enum.find_value(:no_remote_engine, fn pid ->
       try do
-        {:ok, GenServer.call(pid, :cancel, 5_000)}
+        {:ok, GenServer.call(pid, message, 5_000)}
       catch
         :exit, _ -> nil
       end
@@ -220,9 +226,8 @@ defmodule Continuum.Runtime.Engine do
     instance = Instance.lookup(Keyword.get(opts, :instance, Continuum))
     journal = Keyword.get(opts, :journal, Instance.journal(instance))
 
-    with {:ok, run_id} <-
-           Continuum.Runtime.NamespacePrecondition.resolve(instance, journal, run_id, opts) do
-      await_chain(instance, run_id, deadline, journal)
+    with {:ok, run_id} <- NamespacePrecondition.resolve(instance, journal, run_id, opts) do
+      await_chain(instance, run_id, deadline, {journal, opts[:namespace]})
     end
   end
 
@@ -236,13 +241,13 @@ defmodule Continuum.Runtime.Engine do
 
   # A continuation can commit while waiting. The tuple is also a valid
   # workflow result, so only a recorded link can redirect the await.
-  defp await_chain(instance, run_id, deadline, journal) do
-    case do_await(instance, run_id, deadline, journal) do
+  defp await_chain(instance, run_id, deadline, {journal, _namespace} = source) do
+    case do_await(instance, run_id, deadline, source) do
       {:ok, %{state: :completed, result: {:continued, _}}} = result
       when is_durable_journal(journal) ->
         case journal.resolve_chain_tip(instance, run_id) do
           ^run_id -> result
-          successor -> await_chain(instance, successor, deadline, journal)
+          successor -> await_chain(instance, successor, deadline, source)
         end
 
       result ->
@@ -253,17 +258,17 @@ defmodule Continuum.Runtime.Engine do
   # The journal behaviour guarantees get_run/2, but only the built-in
   # adapters guarantee a terminal PubSub message. In particular, :infinity
   # must not turn a custom adapter's lack of a notification into a deadlock.
-  defp do_await(instance, run_id, deadline, journal)
+  defp do_await(instance, run_id, deadline, {journal, _namespace} = source)
        when not is_durable_journal(journal) and journal != Continuum.Runtime.Journal.InMemory do
-    poll_until(instance, run_id, deadline, journal)
+    poll_until(instance, run_id, deadline, source)
   end
 
-  defp do_await(instance, run_id, deadline, journal) do
+  defp do_await(instance, run_id, deadline, source) do
     case subscribe_run(instance, run_id) do
       :ok ->
         try do
-          case poll_once(instance, run_id, journal) do
-            :pending -> await_run_finished(instance, run_id, deadline, journal)
+          case poll_once(instance, run_id, source) do
+            :pending -> await_run_finished(instance, run_id, deadline, source)
             result -> result
           end
         after
@@ -274,7 +279,7 @@ defmodule Continuum.Runtime.Engine do
         end
 
       :error ->
-        poll_until(instance, run_id, deadline, journal)
+        poll_until(instance, run_id, deadline, source)
     end
   end
 
@@ -286,15 +291,15 @@ defmodule Continuum.Runtime.Engine do
     end
   end
 
-  defp poll_until(instance, run_id, deadline, journal) do
-    case poll_once(instance, run_id, journal) do
-      :pending -> poll_pending(instance, run_id, deadline, journal)
+  defp poll_until(instance, run_id, deadline, source) do
+    case poll_once(instance, run_id, source) do
+      :pending -> poll_pending(instance, run_id, deadline, source)
       result -> result
     end
   end
 
-  defp poll_once(instance, run_id, journal) do
-    case journal.get_run(instance, run_id) do
+  defp poll_once(instance, run_id, {journal, namespace}) do
+    case NamespacePrecondition.get_run(instance, journal, run_id, namespace) do
       nil ->
         {:error, :not_found}
 
@@ -323,24 +328,32 @@ defmodule Continuum.Runtime.Engine do
     end
   end
 
-  defp await_run_finished(instance, run_id, deadline, journal) do
+  defp await_run_finished(instance, run_id, deadline, {_journal, namespace} = source) do
     timeout = remaining_timeout(deadline)
 
     receive do
-      {:run_finished, ^run_id, state, payload} ->
+      {:run_finished, ^run_id, state, payload} when is_nil(namespace) ->
         await_result(run_id, state, payload)
+
+      # Broadcasts carry no namespace. A guarded waiter uses them only to
+      # wake up and obtains the actual result from the scoped journal row.
+      {:run_finished, ^run_id, _, _} ->
+        case poll_once(instance, run_id, source) do
+          :pending -> await_run_finished(instance, run_id, deadline, source)
+          result -> result
+        end
     after
       timeout ->
-        poll_until(instance, run_id, deadline, journal)
+        poll_until(instance, run_id, deadline, source)
     end
   end
 
-  defp poll_pending(instance, run_id, deadline, journal) do
+  defp poll_pending(instance, run_id, deadline, source) do
     if deadline_expired?(deadline) do
       {:error, :timeout}
     else
       Process.sleep(5)
-      poll_until(instance, run_id, deadline, journal)
+      poll_until(instance, run_id, deadline, source)
     end
   end
 
@@ -601,17 +614,25 @@ defmodule Continuum.Runtime.Engine do
   end
 
   @impl true
-  def handle_call(:cancel, _from, state) do
+  def handle_call(:cancel, from, state), do: handle_call({:cancel, nil}, from, state)
+
+  def handle_call({:cancel, namespace}, _from, state) do
     # The journal adapter is the single broadcaster of the terminal
     # {:run_finished, _, :cancelled, _} message — a second broadcast here
     # would leak a duplicate into awaiting callers' mailboxes.
-    :ok = cancel_run(state)
-    state = %{state | status: :cancelled, error: :cancelled}
+    case cancel_run(state, namespace) do
+      {:error, :not_found} = error ->
+        # A stale caller may have reached a new engine with the same ID.
+        # Leave its lease and process intact.
+        {:reply, error, state}
 
-    Telemetry.execute([:continuum, :run, :cancelled], %{}, run_metadata(state))
+      :ok ->
+        state = %{state | status: :cancelled, error: :cancelled}
+        Telemetry.execute([:continuum, :run, :cancelled], %{}, run_metadata(state))
 
-    untrack_lease(state)
-    {:stop, :normal, :ok, state}
+        untrack_lease(state)
+        {:stop, :normal, :ok, state}
+    end
   rescue
     error in Continuum.Runtime.JournalError ->
       # Lease rotated under this engine or the run already went terminal —
@@ -932,16 +953,21 @@ defmodule Continuum.Runtime.Engine do
         else: fail_run(state, {:error, error, []}, {:error, error})
   end
 
-  defp cancel_run(%{journal: journal} = state) when is_durable_journal(journal) do
-    journal.cancel_run!(
-      state.instance,
-      state.run_id,
-      state.lease_token
-    )
+  defp cancel_run(state, namespace \\ nil)
+
+  defp cancel_run(%{journal: journal} = state, namespace)
+       when is_durable_journal(journal) or journal == Continuum.Runtime.Journal.InMemory do
+    journal.cancel_run!(state.instance, state.run_id, state.lease_token, namespace)
   end
 
-  defp cancel_run(state) do
-    state.journal.fail!(state.instance, state.run_id, :cancelled, state.lease_token)
+  defp cancel_run(state, namespace) do
+    if is_nil(namespace) or
+         NamespacePrecondition.get_run(state.instance, state.journal, state.run_id, namespace) !=
+           nil do
+      state.journal.fail!(state.instance, state.run_id, :cancelled, state.lease_token)
+    else
+      {:error, :not_found}
+    end
   end
 
   defp durable_cancel(%Instance{repo: nil}, _run_id, _opts), do: {:error, :not_found}
@@ -954,13 +980,14 @@ defmodule Continuum.Runtime.Engine do
         case Lease.acquire(run_id,
                owner: Keyword.get_lazy(opts, :lease_owner, fn -> Lease.owner(instance.name) end),
                repo: instance.repo,
+               namespace: opts[:namespace],
                ttl_seconds: Keyword.get(opts, :lease_ttl_seconds, 30)
              ) do
           {:ok, lease} ->
-            journal.cancel_run!(instance, run_id, lease.token)
+            journal.cancel_run!(instance, run_id, lease.token, opts[:namespace])
 
           {:error, :not_acquired} ->
-            not_acquired_error(instance, run_id)
+            classify_uncancelled_run(instance, run_id, opts[:namespace])
 
           {:error, reason} ->
             {:error, reason}
@@ -971,17 +998,6 @@ defmodule Continuum.Runtime.Engine do
     end
   rescue
     error -> {:error, error}
-  end
-
-  # Lease.acquire refuses both nonexistent runs and live leases held by
-  # another owner; operators must be able to tell "no such run" apart from
-  # "run is owned by an unreachable node".
-  defp not_acquired_error(instance, run_id) do
-    case Continuum.Runtime.Journal.Postgres.get_run(instance, run_id) do
-      nil -> {:error, :not_found}
-      %{state: state} when state in [:running, :suspended] -> {:error, :owned_elsewhere}
-      %{state: state} -> {:error, {:run_not_active, state}}
-    end
   end
 
   defp finalize(%{status: :suspended} = state), do: {:noreply, state}

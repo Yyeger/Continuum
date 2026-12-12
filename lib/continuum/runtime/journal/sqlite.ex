@@ -94,6 +94,7 @@ defmodule Continuum.Runtime.Journal.SQLite do
     to: Postgres
 
   defdelegate cancel_run!(instance, run_id, lease_token), to: Postgres
+  defdelegate cancel_run!(instance, run_id, lease_token, namespace), to: Postgres
 
   defdelegate schedule_timer!(instance, run_id, event, timer, lease_token), to: Postgres
 
@@ -131,6 +132,9 @@ defmodule Continuum.Runtime.Journal.SQLite do
 
   @impl true
   defdelegate get_run(instance, run_id), to: Postgres
+
+  @doc false
+  defdelegate get_run(instance, run_id, namespace), to: Postgres
 
   @doc false
   defdelegate decode_event(event), to: Postgres

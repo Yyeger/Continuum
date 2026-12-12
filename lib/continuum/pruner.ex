@@ -31,6 +31,7 @@ defmodule Continuum.Pruner do
   @type idempotency_policy :: :keep | :delete
   @type plan :: %{
           chains: [map()],
+          completed_before: DateTime.t(),
           run_ids: [binary()],
           chain_count: non_neg_integer(),
           run_count: non_neg_integer(),
@@ -45,12 +46,14 @@ defmodule Continuum.Pruner do
          {:ok, batch_size} <- batch_size(opts),
          {:ok, older_than_days} <- older_than_days(opts),
          {:ok, idempotency_policy} <- idempotency_policy(opts) do
-      chains = candidate_chains(repo, batch_size, older_than_days)
+      cutoff = SQL.add_utc(SQL.now(repo), -older_than_days * 86_400, :second)
+      chains = candidate_chains(repo, batch_size, cutoff)
       run_ids = Enum.flat_map(chains, & &1.run_ids)
 
       {:ok,
        %{
          chains: chains,
+         completed_before: cutoff,
          run_ids: run_ids,
          chain_count: length(chains),
          run_count: length(run_ids),
@@ -76,10 +79,10 @@ defmodule Continuum.Pruner do
     error -> {:error, error}
   end
 
-  defp candidate_chains(repo, batch_size, older_than_days) do
+  defp candidate_chains(repo, batch_size, cutoff) do
     case SQL.dialect(repo) do
-      :postgres -> candidate_chains_postgres(repo, batch_size, older_than_days)
-      :sqlite -> candidate_chains_sqlite(repo, batch_size, older_than_days)
+      :postgres -> candidate_chains_postgres(repo, batch_size, cutoff)
+      :sqlite -> candidate_chains_sqlite(repo, batch_size, cutoff)
     end
   end
 
@@ -118,9 +121,8 @@ defmodule Continuum.Pruner do
 
   # `min` over 0/1 comparisons is `bool_and`: both ignore NULL inputs. Chain
   # members are ordered in Elixir rather than with an ordered aggregate.
-  defp candidate_chains_sqlite(repo, batch_size, older_than_days) do
+  defp candidate_chains_sqlite(repo, batch_size, cutoff) do
     now = SQL.utc_now()
-    cutoff = SQL.add_utc(now, -older_than_days * 86_400, :second)
 
     %{rows: rows} =
       repo.query!(
@@ -178,7 +180,7 @@ defmodule Continuum.Pruner do
   # PostgreSQL returns these `timestamp` columns as naive datetimes.
   defp naive(timestamp), do: timestamp |> SQL.decode_timestamp() |> DateTime.to_naive()
 
-  defp candidate_chains_postgres(repo, batch_size, older_than_days) do
+  defp candidate_chains_postgres(repo, batch_size, cutoff) do
     %{rows: rows} =
       repo.query!(
         """
@@ -192,9 +194,7 @@ defmodule Continuum.Pruner do
             bool_and(parent.id IS NULL) AS parents_safe,
             bool_and(r.completed_at IS NOT NULL) AS completed,
             bool_and(r.retention_until IS NOT NULL AND r.retention_until < now()) AS expired,
-            bool_and(
-              r.completed_at < (now() - ($2::int * interval '1 day'))
-            ) AS older_than_cutoff
+            bool_and(r.completed_at < $2::timestamp) AS older_than_cutoff
           FROM continuum_runs r
           LEFT JOIN (#{protected_parents_sql("now()")}) parent ON parent.id = r.parent_run_id
           GROUP BY COALESCE(r.correlation_id, r.id)
@@ -214,7 +214,7 @@ defmodule Continuum.Pruner do
         ORDER BY cs.oldest_completed_at, cs.logical_id
         LIMIT $3
         """,
-        [@terminal_states, older_than_days, batch_size]
+        [@terminal_states, DateTime.to_naive(cutoff), batch_size]
       )
 
     Enum.map(rows, fn [logical_id, run_ids, oldest, newest] ->
@@ -230,21 +230,7 @@ defmodule Continuum.Pruner do
   defp execute_transaction!(repo, plan) do
     run_ids = plan.run_ids
     lock_parents!(repo, run_ids)
-
-    locked =
-      repo.all(
-        SQL.for_update(
-          from(r in Run,
-            where: r.id in ^run_ids,
-            select: {r.id, r.state, r.retention_until}
-          ),
-          repo
-        )
-      )
-
-    unless length(locked) == length(run_ids) and Enum.all?(locked, &still_prunable?/1) do
-      repo.rollback(:plan_changed)
-    end
+    lock_chains!(repo, plan)
 
     if repo.exists?(from(r in Run, where: r.parent_run_id in ^run_ids)) do
       repo.rollback(:child_lineage_changed)
@@ -265,6 +251,45 @@ defmodule Continuum.Pruner do
       deleted_idempotency_count: deleted_idempotency_count
     })
   end
+
+  defp lock_chains!(repo, %{completed_before: %DateTime{} = cutoff} = plan) do
+    run_ids = plan.run_ids
+    planned = for chain <- plan.chains, id <- chain.run_ids, into: %{}, do: {id, chain.logical_id}
+
+    locked =
+      repo.all(
+        SQL.for_update(
+          from(r in Run,
+            where: r.id in ^run_ids,
+            order_by: r.id,
+            select: map(r, [:id, :correlation_id, :state, :completed_at, :retention_until])
+          ),
+          repo
+        )
+      )
+
+    now = SQL.now(repo)
+    members = Map.new(locked, &{&1.id, &1.correlation_id || &1.id})
+
+    unless members == planned and length(locked) == length(run_ids) and
+             Enum.all?(locked, &still_prunable?(&1, cutoff, now)) do
+      repo.rollback(:plan_changed)
+    end
+
+    # A continuation locks its predecessor. Use a fresh statement after our
+    # locks are granted to see any successor committed while we waited.
+    roots = Enum.map(plan.chains, & &1.logical_id)
+
+    additional =
+      from(r in Run,
+        where: r.id not in ^run_ids,
+        where: r.correlation_id in ^roots or r.id in ^roots or r.continued_from_run_id in ^run_ids
+      )
+
+    if repo.exists?(additional), do: repo.rollback(:plan_changed)
+  end
+
+  defp lock_chains!(repo, _old_plan), do: repo.rollback(:plan_changed)
 
   # Lock parents first in the same order as cancellation, then recheck in
   # a fresh statement so we also see any retry that committed while waiting.
@@ -293,12 +318,11 @@ defmodule Continuum.Pruner do
     end
   end
 
-  defp still_prunable?({_id, state, %DateTime{} = retention_until})
-       when state in @terminal_states do
-    DateTime.before?(retention_until, DateTime.utc_now())
+  defp still_prunable?(run, cutoff, now) do
+    run.state in @terminal_states and not is_nil(run.completed_at) and
+      DateTime.before?(run.completed_at, cutoff) and not is_nil(run.retention_until) and
+      DateTime.before?(run.retention_until, now)
   end
-
-  defp still_prunable?(_run), do: false
 
   defp dependent_counts(_repo, []), do: %{}
 
