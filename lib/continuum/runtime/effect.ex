@@ -756,6 +756,9 @@ defmodule Continuum.Runtime.Effect do
 
       :none ->
         case history_event(ctx, ctx.cursor) do
+          nil when ctx.journal == Continuum.Runtime.Journal.ReadOnly ->
+            refuse_live!(ctx, effect)
+
           nil ->
             journal_patched!(ctx, patch_name, command_id)
 

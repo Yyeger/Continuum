@@ -105,6 +105,11 @@ defmodule Continuum.AstCheck do
     {Process, :exit} => "process mutation is non-deterministic; wrap in an activity",
     {Continuum, :start} =>
       "start root workflows outside workflow code; use await(child(MyWorkflow.run(input))) for children",
+    {Continuum, :query} => "query run state outside the workflow or through an activity",
+    {Continuum, :start_unique} => "start workflows outside the workflow or use start_child/3",
+    {Continuum, :signal_unique} => "send signals outside workflow code or through an activity",
+    {Continuum, :set_attributes} => "set attributes outside workflow code or through an activity",
+    {Continuum, :schedule_at} => "create schedules outside workflow code or through an activity",
     {Continuum, :schedule_every} =>
       "create recurring schedules outside workflow code or through an activity",
     {Continuum, :signal} =>

@@ -8,7 +8,9 @@ defmodule Quickstart.Review do
   use Continuum.Workflow
 
   def run(order_id) do
+    set_query(:order_status, :awaiting_review)
     decision = await(signal(:review))
+    set_query(:order_status, decision)
     {:ok, %{order_id: order_id, decision: decision}}
   end
 end
@@ -44,7 +46,9 @@ children =
 {:ok, _} = Supervisor.start_link(children, strategy: :one_for_one)
 opts = [instance: :quickstart]
 {:ok, id} = Continuum.start(Quickstart.Review, "order-42", opts)
+{:ok, :awaiting_review} = Continuum.query(id, :order_status, opts)
 :ok = Continuum.signal(id, :review, :approved, opts)
 {:ok, %{state: :completed, result: {:ok, order}}} = Continuum.await(id, 5_000, opts)
+{:ok, :approved} = Continuum.query(id, :order_status, opts)
 IO.inspect(order, label: "Completed #{id}")
 IO.puts("History saved to #{database}")

@@ -1,5 +1,55 @@
 # Search and Query
 
+## Named workflow queries
+
+Use `set_query/2` inside a workflow to expose business state. Each call
+returns `:ok`. The most recent assignment reached during replay wins.
+
+```elixir
+defmodule MyApp.OrderReview do
+  use Continuum.Workflow
+
+  def run(_order) do
+    set_query(:order_status, :awaiting_fraud_review)
+    decision = await(signal(:fraud_review))
+    set_query(:order_status, decision)
+    {:ok, decision}
+  end
+end
+
+{:ok, id} = Continuum.start(MyApp.OrderReview, %{}, namespace: "retail")
+{:ok, :awaiting_fraud_review} = Continuum.query(id, :order_status, namespace: "retail")
+```
+
+The answer describes a single run at its committed history. A signal in the
+mailbox changes the answer only after the workflow consumes it. Query the
+successor ID explicitly after a continuation. A missing assignment returns
+`{:error, :query_not_found}` and an assigned `nil` returns `{:ok, nil}`.
+Authorize readers in the host application and pass the expected namespace.
+A namespace mismatch returns `{:error, :not_found}`.
+
+Replay uses the run's pinned workflow version and stops at pending effects.
+It never starts the engine, dispatches activities or writes answers to the
+journal. Use deterministic expressions for query values. They run during
+ordinary execution too. Replay cannot sandbox arbitrary Elixir code.
+Adding a query changes the version hash. Keep the original module available
+for older runs or queries can fail with `:unknown_version`.
+
+| Option | Default | Maximum |
+|---|---:|---:|
+| `:timeout_ms` | 2,000 | 5,000 |
+| `:max_events` | 2,000 | 10,000 |
+| `:max_history_bytes` | 8 MiB | 16 MiB |
+| `:max_payload_bytes` | 64 KiB | 1 MiB |
+
+A compatible snapshot counts toward the history byte budget. Set
+`snapshot: false` to replay the full history. The payload limit also applies
+to the input and answer. A failed or interrupted replay returns an error
+such as `:replay_drift`, `:replay_failed` or `:replay_timeout` without
+returning a partial answer.
+
+## Search attributes
+
 Continuum stores operator-facing metadata on `continuum_runs.attributes`, a JSONB
 map set when a run starts or updated later by surrounding application code.
 On SQLite the column holds JSON text; see the [SQLite guide](sqlite.md) for the

@@ -257,12 +257,8 @@ defmodule Continuum.QueryTest do
     run_id
   end
 
-  test "the deprecated query/1,2 names still delegate to list_runs" do
-    # `query/1,2` are reserved for a per-run named read (v0.10), which could
-    # only be told apart from a paginated row search by a first-argument guard
-    # once the API freezes. They stay as deprecated delegates for one release.
-    # Called through `apply/3` so this test does not emit the deprecation
-    # warning it exists to prove is there.
+  test "legacy searches still delegate to list_runs" do
+    # query/2 now also accepts a run ID and an atom. Only query/1 remains deprecated.
     assert apply(Continuum, :query, [[per_page: 1]]) == Continuum.list_runs(per_page: 1)
 
     assert apply(Continuum, :query, [Continuum, [per_page: 1]]) ==
@@ -270,14 +266,9 @@ defmodule Continuum.QueryTest do
 
     assert {:docs_v1, _, _, _, _, _, docs} = Code.fetch_docs(Continuum)
 
-    for arity <- [1, 2] do
-      assert Enum.any?(docs, fn
-               {{:function, :query, ^arity}, _line, _sig, _doc, meta} ->
-                 meta[:deprecated] =~ "list_runs"
-
-               _entry ->
-                 false
-             end)
-    end
+    assert Enum.any?(docs, fn
+             {{:function, :query, 1}, _line, _sig, _doc, meta} -> meta[:deprecated] =~ "list_runs"
+             _entry -> false
+           end)
   end
 end

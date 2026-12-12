@@ -38,6 +38,35 @@ defmodule Continuum.Workflow do
   """
 
   @doc """
+  Expose the latest business value for a named read via `Continuum.query/3`.
+
+      set_query(:order_status, :awaiting_review)
+      decision = await signal(:review)
+      set_query(:order_status, decision)
+
+  The last call reached by replay wins, including when a later effect is
+  pending. The value expression runs in ordinary workflow code and must be
+  deterministic. This function always returns `:ok`. It emits no journal
+  event, runs no callback and cannot tell the workflow if it is being queried.
+  """
+  @doc since: "0.10.0"
+  @spec set_query(atom(), term()) :: :ok
+  def set_query(name, value) when is_atom(name) and not is_nil(name) do
+    case Continuum.Runtime.Context.get() do
+      nil ->
+        raise Continuum.NotInWorkflowError, "set_query/2 requires a workflow"
+
+      %{query_name: ^name} = ctx ->
+        Continuum.Runtime.Context.put(%{ctx | query_answer: {:ok, value}})
+
+      _ ->
+        :ok
+    end
+
+    :ok
+  end
+
+  @doc """
   Macro: schedule an activity. The result is journaled on first execution
   and replayed on resume.
 
@@ -415,6 +444,7 @@ defmodule Continuum.Workflow do
 
       import Continuum.Workflow,
         only: [
+          set_query: 2,
           activity: 1,
           activity: 2,
           activity_all: 1,

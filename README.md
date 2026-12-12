@@ -224,7 +224,7 @@ Add Continuum and a Postgres driver to your dependencies:
 ```elixir
 def deps do
   [
-    {:continuum, "~> 0.9.6"},
+    {:continuum, "~> 0.10.0"},
     {:postgrex, "~> 0.22.4"}
   ]
 end
@@ -329,7 +329,7 @@ end
   100 historical slots and queues missing occurrences with `execute: true`.
   Retrying preserves existing run IDs and the next scheduled occurrence.
 
-Both features work on PostgreSQL and SQLite. No migration is needed from v0.9.x. [Scheduling examples](https://github.com/Yyeger/Continuum/blob/v0.9.6/guides/schedules.md)
+Both features work on PostgreSQL and SQLite. No migration is needed from v0.9.x. [Scheduling examples](https://github.com/Yyeger/Continuum/blob/v0.10.0/guides/schedules.md)
 
 ### Operations & observability
 
@@ -351,6 +351,8 @@ Both features work on PostgreSQL and SQLite. No migration is needed from v0.9.x.
   stay keyed by global `run_id`.
 - **Search attributes and structured queries** — `attributes:` /
   `Continuum.set_attributes/3` plus `Continuum.list_runs/1,2`.
+- **[Named workflow queries](https://github.com/Yyeger/Continuum/blob/v0.10.0/guides/search-and-query.md#named-workflow-queries)** — expose business state with `set_query/2` and read it with
+  `Continuum.query(run_id, :order_status)` through bounded, read-only replay.
 - **Cluster-aware wake routing** over `:pg` for cross-node wakeups. The Postgres
   lease and fencing token remain the sole authority for writes.
 
@@ -447,7 +449,7 @@ Upgrading? See the [migration guides](https://github.com/Yyeger/Continuum/tree/m
 
 ## Status
 
-Continuum is **v0.9.6 (pre-1.0)**. The durable engine, determinism enforcement,
+Continuum is **v0.10.0 (pre-1.0)**. The durable engine, determinism enforcement,
 workflow composition, observability, and clustering surface are implemented and
 covered by tests, including crash-resume, lease-fencing races, and
 property-based replay. APIs may still change before 1.0 — pin to a specific

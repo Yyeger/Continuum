@@ -1,8 +1,8 @@
 # Continuum roadmap
 
-The current package version is **0.9.6**. See [mix.exs](mix.exs) and
+The current package version is **0.10.0**. See [mix.exs](mix.exs) and
 the [changelog](CHANGELOG.md) for release notes and verification.
-Milestones from v0.10.0 through v1.0.0 are proposals.
+Milestones from v0.11.0 through v1.0.0 are proposals.
 
 ## v0.9.4 — Reliability and developer experience
 
@@ -138,14 +138,13 @@ in the README with fresh screenshots and a concise feature comparison.
   orders example to demonstrate payments, retries, compensation, scheduling
   and recovery after a crash.
 
-### v0.10.0 — Named read-only workflow queries
+### v0.10.0 (implemented) — Named read-only workflow queries
 
-Let callers ask a workflow for business state, such as whether an order is
-waiting for fraud review, without interpreting journal events. The proposed
-`Continuum.query(run_id, :order_status)` API should use the pinned workflow
-version, bound replay work and produce the same answer with or without a
-snapshot. Verify that queries cannot schedule effects or mutate history.
-Track the design in [issue #2](https://github.com/Yyeger/Continuum/issues/2).
+Callers can ask whether an order is waiting for fraud review with
+`Continuum.query(run_id, :order_status)`. [Named queries](guides/search-and-query.md#named-workflow-queries)
+use the pinned workflow version and bound replay work. They give the same
+answer with or without a snapshot and cannot schedule effects or mutate
+history. See [issue #2](https://github.com/Yyeger/Continuum/issues/2).
 
 ### v0.11.0 — Cron and timezone-aware schedules
 

@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Orientation for agents working on Continuum. Current package version: **0.9.6**.
+Orientation for agents working on Continuum. Current package version: **0.10.0**.
 The [changelog](CHANGELOG.md) records release verification and upgrade steps.
 
 [ROADMAP.md](ROADMAP.md) is the current scope record. Setup and verification

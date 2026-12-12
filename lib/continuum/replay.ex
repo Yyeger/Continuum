@@ -161,31 +161,40 @@ defmodule Continuum.Replay do
       workflow_module: workflow_module,
       lease_token: Keyword.get(opts, :lease_token),
       instance: Instance.lookup(Keyword.get(opts, :instance, Continuum)),
+      query_name: opts[:query_name],
       journal: Keyword.get(opts, :journal, Journal.ReadOnly)
     }
 
     Context.put(ctx)
 
     try do
-      result = workflow_module.run(input)
-      Context.validate_return!(result)
-
-      case unconsumed_history(history) do
-        nil -> {:ok, result}
-        leftover -> {:error, {:history_not_consumed, leftover}}
-      end
-    catch
-      {token, reason} when token == :continuum_suspend ->
-        {:suspended, reason}
-
-      {token, next_run_id} when token == :continuum_continued_as_new ->
-        {:continued, next_run_id}
-
-      kind, reason ->
-        {:error, {kind, reason, __STACKTRACE__}}
+      outcome = execute(workflow_module, input, history)
+      if is_nil(ctx.query_name), do: outcome, else: query_answer(outcome)
     after
       Context.clear()
     end
+  end
+
+  defp query_answer({:error, _} = error), do: error
+  defp query_answer(_outcome), do: Context.get().query_answer || {:error, :query_not_found}
+
+  defp execute(workflow_module, input, history) do
+    result = workflow_module.run(input)
+    Context.validate_return!(result)
+
+    case unconsumed_history(history) do
+      nil -> {:ok, result}
+      leftover -> {:error, {:history_not_consumed, leftover}}
+    end
+  catch
+    {token, reason} when token == :continuum_suspend ->
+      {:suspended, reason}
+
+    {token, next_run_id} when token == :continuum_continued_as_new ->
+      {:continued, next_run_id}
+
+    kind, reason ->
+      {:error, {kind, reason, __STACKTRACE__}}
   end
 
   defp unconsumed_history(history) do

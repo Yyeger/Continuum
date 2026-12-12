@@ -19,6 +19,7 @@ defmodule Continuum do
     * `signal/3` — deliver an external signal to a running workflow
     * `cancel/2` — cancel a running workflow
     * `await/2` — block until a workflow completes (test/synchronous use)
+    * `query/2` — read a named business value from one run
     * `list_runs/1` and `get_run/2` — inspect durable runs
     * `set_attributes/3` — externally update run search attributes
     * `now/0`, `uuid4/0`, `random/0`, `side_effect/1` — deterministic primitives
@@ -376,12 +377,35 @@ defmodule Continuum do
   def query(opts \\ []), do: list_runs(opts)
 
   @doc """
-  Deprecated. Use `list_runs/2`.
+  Read a named workflow value. See `query/3` and `Continuum.Workflow.set_query/2`.
+
+      Continuum.query(run_id, :order_status)
+
+  The legacy `query(instance, keyword_options)` form still delegates to
+  `list_runs/2`. Use `list_runs/2` for new searches.
   """
-  @deprecated "Use Continuum.list_runs/2 instead"
+  @spec query(run_id(), atom()) :: {:ok, term()} | {:error, term()}
   @spec query(atom() | Continuum.Runtime.Instance.t(), keyword()) ::
           {:ok, Continuum.Page.t(Continuum.Run.t())} | {:error, term()}
-  def query(instance, opts), do: list_runs(instance, opts)
+  def query(instance, opts) when is_list(opts), do: list_runs(instance, opts)
+  def query(run_id, name), do: query(run_id, name, [])
+
+  @doc """
+  Replay one physical run read-only and return its last `set_query/2` value.
+  Returns `{:error, :query_not_found}` when replay has not reached that name.
+  Uses the stored version, stops at pending effects and never follows a
+  continuation. The caller must authorize access to the returned business data.
+
+  Use `:instance` to choose a runtime and `:namespace` to restrict access.
+  A configured repo selects durable storage. For tests, explicitly pass
+  `journal: Continuum.Runtime.Journal.InMemory` to read an in-memory run.
+  Set `snapshot: false` to replay from events alone. Limits default to
+  2,000 events, 8 MiB history, 64 KiB per payload or answer and 2 seconds.
+  See `Continuum.Observer.replay_report/2` for limit options and hard caps.
+  """
+  @doc since: "0.10.0"
+  @spec query(run_id(), atom(), keyword()) :: {:ok, term()} | {:error, term()}
+  def query(run_id, name, opts), do: Continuum.WorkflowQuery.run(run_id, name, opts)
 
   @doc """
   Load one durable run by id. Pass `namespace: expected_namespace` to reject a

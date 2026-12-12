@@ -10,45 +10,61 @@ defmodule Continuum.Replay.BoundedHistory do
   # payloads to the replay process. Checking sizes after repo.get/all would
   # already have allocated an arbitrarily large history in the caller. The
   # statements are shared with SQLite, which has `octet_length` since 3.43.
-  def fetch_run(instance, id, limits) do
+  def fetch_run(instance, id, limits, opts \\ []) do
     max_bytes = limits.payload_bytes
 
-    row =
-      instance.repo.one(
-        from(r in Run,
-          where: r.id == ^id,
-          select: %{
-            id: r.id,
-            workflow: r.workflow,
-            version_hash: r.version_hash,
-            namespace: r.namespace,
-            state: r.state,
-            input:
-              fragment(
-                "CASE WHEN octet_length(?) <= ? THEN ? ELSE NULL END",
-                r.input,
-                ^max_bytes,
-                r.input
-              ),
-            result:
-              fragment(
-                "CASE WHEN octet_length(?) <= ? THEN ? ELSE NULL END",
-                r.result,
-                ^max_bytes,
-                r.result
-              ),
-            too_large:
-              fragment(
-                "octet_length(?) > ? OR COALESCE(octet_length(?), 0) > ?",
-                r.input,
-                ^max_bytes,
-                r.result,
-                ^max_bytes
-              )
-          }
-        )
+    query =
+      from(r in Run,
+        where: r.id == ^id,
+        select: %{
+          id: r.id,
+          workflow: r.workflow,
+          version_hash: r.version_hash,
+          namespace: r.namespace,
+          state: r.state,
+          input:
+            fragment(
+              "CASE WHEN octet_length(?) <= ? THEN ? ELSE NULL END",
+              r.input,
+              ^max_bytes,
+              r.input
+            )
+        }
       )
 
+    query =
+      if namespace = opts[:namespace],
+        do: where(query, [r], r.namespace == ^namespace),
+        else: query
+
+    # A small business answer must remain readable even when the workflow's
+    # final return value is large. Only replay reports need the stored result.
+    query =
+      if Keyword.get(opts, :result, true) do
+        select_merge(query, [r], %{
+          result:
+            fragment(
+              "CASE WHEN octet_length(?) <= ? THEN ? ELSE NULL END",
+              r.result,
+              ^max_bytes,
+              r.result
+            ),
+          too_large:
+            fragment(
+              "octet_length(?) > ? OR COALESCE(octet_length(?), 0) > ?",
+              r.input,
+              ^max_bytes,
+              r.result,
+              ^max_bytes
+            )
+        })
+      else
+        select_merge(query, [r], %{
+          too_large: fragment("octet_length(?) > ?", r.input, ^max_bytes)
+        })
+      end
+
+    row = instance.repo.one(query)
     # SQLite returns the comparison as 0/1 rather than a boolean.
     case row do
       nil -> {:error, {:run_not_found, id}}
@@ -114,6 +130,9 @@ defmodule Continuum.Replay.BoundedHistory do
 
         {:ok, snapshot, if(snapshot, do: row.bytes, else: 0)}
     end
+  rescue
+    # Keep the live journal's fallback for corrupt or unsupported envelopes.
+    _ in [ArgumentError, Continuum.DurableTermError] -> {:ok, nil, 0}
   end
 
   defp events(instance, id, snapshot, limits, snapshot_bytes) do

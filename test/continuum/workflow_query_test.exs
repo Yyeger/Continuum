@@ -1,0 +1,209 @@
+defmodule Continuum.WorkflowQueryTest do
+  use ExUnit.Case,
+    async: false,
+    parameterize: [%{repo: Continuum.Test.Repo}, %{repo: Continuum.Test.SQLiteRepo, sqlite: true}]
+
+  import Ecto.Query
+  alias Continuum.Runtime.{Instance, Journal}
+  alias Continuum.Schema.{ActivityTask, Event, Run, Signal, Snapshot, Timer, WorkflowVersion}
+
+  defmodule Review do
+    use Continuum.Workflow, workflow: Demo.Order
+
+    def run(input) do
+      set_query(:amount, Continuum.side_effect(fn -> input end))
+      set_query(:progress, nil)
+      :ok = set_query(:status, :awaiting_review)
+      decision = await(signal(:review))
+      set_query(:status, {:reviewed, decision})
+      Continuum.side_effect(fn -> :complete end)
+    end
+  end
+
+  defmodule V2 do
+    use Continuum.Workflow, workflow: Demo.Order
+    def run(_), do: set_query(:status, :new)
+  end
+
+  defmodule FirstEffect do
+    use Continuum.Workflow
+
+    def run(_) do
+      set_query(:status, :ready)
+      activity(ShouldNeverRun.charge(42))
+      set_query(:status, :charged)
+    end
+  end
+
+  defmodule Patch do
+    use Continuum.Workflow
+
+    def run(_) do
+      set_query(:status, :ready)
+      Continuum.patched?(:new)
+      set_query(:status, :after_patch)
+      String.duplicate("x", 100_000)
+    end
+  end
+
+  defmodule Forever do
+    use Continuum.Workflow
+    def run(_), do: loop(0)
+    defp loop(n), do: loop(n + 1)
+  end
+
+  setup %{repo: repo} do
+    if repo == Continuum.Test.Repo do
+      owner = Ecto.Adapters.SQL.Sandbox.start_owner!(repo, shared: true)
+      on_exit(fn -> Ecto.Adapters.SQL.Sandbox.stop_owner(owner) end)
+    else
+      Continuum.Test.SQLiteCase.reset!()
+    end
+
+    name = __MODULE__
+
+    children =
+      Continuum.children(
+        name: name,
+        repo: repo,
+        dispatcher: false,
+        activity_dispatcher: false,
+        timer_wheel: false,
+        schedule_runner: false,
+        signal_router: false,
+        version_registry: false,
+        recovery: false
+      )
+
+    start_supervised!(%{
+      id: name,
+      start: {Supervisor, :start_link, [children, [strategy: :one_for_one]]},
+      type: :supervisor
+    })
+
+    on_exit(fn -> :persistent_term.erase({Instance, name}) end)
+    instance = Instance.lookup(name)
+
+    %{
+      opts: [instance: name, namespace: "retail"],
+      instance: instance,
+      journal: Instance.journal(instance)
+    }
+  end
+
+  test "answers the pinned version at a wait and after completion with or without a snapshot",
+       %{opts: opts, instance: instance, journal: journal, repo: repo} do
+    {:ok, id} = Continuum.start(Review, 12, opts)
+    :ok = Continuum.Test.drive_until_state(id, [:suspended], opts)
+    {:ok, _} = Continuum.VersionRegistry.ensure_registered(V2)
+    assert {:ok, :awaiting_review} = Continuum.query(id, :status, opts)
+    assert {:ok, nil} = Continuum.query(id, :progress, opts)
+    assert {:error, :query_not_found} = Continuum.query(id, :unknown, opts)
+
+    assert {:error, :not_found} =
+             Continuum.query(id, :amount, Keyword.put(opts, :namespace, "other"))
+
+    :ok = Continuum.signal(id, :review, :approved, opts)
+    assert {:ok, %{result: :complete}} = Continuum.Test.drive(id, opts)
+
+    hash = Review.__continuum_workflow__().version_hash
+    {:ok, snapshot} = Continuum.Snapshot.compact(id, hash, journal.load(instance, id))
+    :ok = journal.take_snapshot!(instance, snapshot)
+    assert {:error, :query_not_found} = Continuum.query(id, false, opts)
+    before = state(repo)
+
+    for enabled <- [true, false] do
+      options = [snapshot: enabled] ++ opts
+      assert {:ok, {:reviewed, :approved}} = Continuum.query(id, :status, options)
+      assert {:ok, 12} = Continuum.query(id, :amount, options)
+    end
+
+    assert state(repo) == before
+
+    assert {:error, :history_event_limit} =
+             Continuum.query(id, :status, [snapshot: false, max_events: 1] ++ opts)
+
+    assert {:error, :snapshot_too_large} =
+             Continuum.query(id, :status, [max_history_bytes: 1] ++ opts)
+
+    repo.update_all(from(s in Snapshot, where: s.run_id == ^id),
+      set: [payload: :erlang.term_to_binary(:invalid)]
+    )
+
+    assert {:ok, {:reviewed, :approved}} = Continuum.query(id, :status, opts)
+  end
+
+  test "the tail cannot schedule an activity, start workers, or register a missing version",
+       %{opts: opts, instance: instance, journal: journal, repo: repo} do
+    id = Ecto.UUID.generate()
+    :ok = journal.start_run(instance, id, FirstEffect, 1, namespace: "retail")
+    repo.delete_all(WorkflowVersion)
+    before = state(repo)
+    assert {:ok, :ready} = Continuum.query(id, :status, opts)
+    assert [] == Registry.lookup(instance.registry, id)
+    assert state(repo) == before
+    assert {:error, :invalid_query_options} = Continuum.query(id, :status, [against: V2] ++ opts)
+    assert {:error, :invalid_journal} = Continuum.query(id, :status, [journal: Fake] ++ opts)
+
+    assert {:error, :invalid_query_options} =
+             Continuum.query(id, :status, [timeout_ms: 5001] ++ opts)
+
+    repo.update_all(from(r in Run, where: r.id == ^id), set: [version_hash: "missing"])
+    assert {:error, :unknown_version} = Continuum.query(id, :status, opts)
+  end
+
+  test "an unrecorded patch suspends and a large terminal result is not fetched",
+       %{opts: opts, instance: instance, journal: journal, repo: repo} do
+    id = Ecto.UUID.generate()
+    :ok = journal.start_run(instance, id, Patch, 1, namespace: "retail")
+    assert {:ok, :ready} = Continuum.query(id, :status, opts)
+    assert [] == journal.load(instance, id)
+    {:ok, done} = Continuum.start(Patch, 1, opts)
+    assert {:ok, %{state: :completed}} = Continuum.await(done, 2_000, opts)
+    assert {:ok, :after_patch} = Continuum.query(done, :status, opts)
+    assert {:error, :run_payload_too_large} = Continuum.Observer.replay_report(done, opts)
+    assert repo.get!(Run, done).state == "completed"
+  end
+
+  test "queries do not consume pending signals or extend history", %{repo: repo, opts: opts} do
+    {:ok, id} = Continuum.start(Review, 12, opts)
+    :ok = Continuum.Test.drive_until_state(id, [:suspended], opts)
+
+    repo.insert!(%Signal{
+      run_id: id,
+      correlation_id: id,
+      name: "review",
+      payload: :erlang.term_to_binary(:approved),
+      inserted_at: DateTime.utc_now()
+    })
+
+    before = state(repo)
+    assert {:ok, :awaiting_review} = Continuum.query(id, :status, opts)
+
+    if repo == Continuum.Test.Repo,
+      do: assert({:ok, :awaiting_review} = Continuum.query(id, :status))
+
+    assert state(repo) == before
+  end
+
+  test "timeouts are bounded", %{opts: opts, instance: instance, journal: journal} do
+    id = Ecto.UUID.generate()
+    :ok = journal.start_run(instance, id, Forever, :input, namespace: "retail")
+    assert {:error, :replay_timeout} = Continuum.query(id, :status, [timeout_ms: 60] ++ opts)
+  end
+
+  test "in-memory replay answers without executing the first activity", %{instance: instance} do
+    id = Ecto.UUID.generate()
+    :ok = Journal.InMemory.start_run(instance, id, FirstEffect, :value)
+
+    assert {:ok, :ready} =
+             Continuum.query(id, :status, instance: instance, journal: Journal.InMemory)
+
+    assert [] == Journal.InMemory.load(instance, id)
+  end
+
+  defp state(repo) do
+    for table <- [Run, ActivityTask, Timer, Event, Signal, Snapshot, WorkflowVersion],
+        do: {table, Enum.sort(repo.all(table))}
+  end
+end

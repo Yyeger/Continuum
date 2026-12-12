@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.10.0 — 2026-12-12 — Named workflow queries
+
+- Publish a deterministic business value with `set_query/2` and read it with
+  `Continuum.query(run_id, name, opts)`. Replay uses the original version,
+  with limits on events, bytes, memory and elapsed time. Pending effects
+  suspend without any dispatch. Queries do not change journal or snapshot
+  formats and require no migration.
+- Keep existing `query(instance, keyword_options)` searches working. Prefer
+  `list_runs/2` for searches. The compiler can only deprecate a whole arity,
+  so this legacy two-argument form no longer emits a warning.
+- Adding a query to workflow code changes the version hash. Retain the old
+  code for existing runs. Those versions can answer only the queries they
+  declared.
+
 ## v0.9.6 — 2026-12-12 — Activity progress and setup
 
 - Set `heartbeat_timeout` on a context-aware activity to retry stalled attempts

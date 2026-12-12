@@ -44,11 +44,12 @@ defmodule Continuum.ObanTest do
   end
 
   defmodule SlowActivity do
-    use Continuum.Activity, retry: [max_attempts: 1], timeout: 1
+    # Allow the worker to start even when the suite is under scheduler load.
+    use Continuum.Activity, retry: [max_attempts: 1], timeout: 100
 
     def run(probe) do
       Continuum.Test.ImpureProbe.notify(probe, :slow_started)
-      Process.sleep(25)
+      Process.sleep(500)
       {:ok, :too_late}
     end
   end
