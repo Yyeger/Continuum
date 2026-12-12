@@ -11,8 +11,9 @@ defmodule Mix.Tasks.Continuum.Gen.Migration do
       mix continuum.gen.migration --from 0.8.5
       mix continuum.gen.migration --from 0.10.0
 
-  Writes a single migration file under `priv/repo/migrations/` (or whatever
-  is configured for your repo) that creates: `continuum_runs`,
+  Writes a single migration file under the repo's Ecto migrations directory
+  (for example `priv/billing_repo/migrations/` for `MyApp.BillingRepo`).
+  The fresh migration creates `continuum_runs`,
   monthly-partitioned `continuum_events`, `continuum_signals`,
   `continuum_timers`, `continuum_activity_tasks`,
   `continuum_activity_results`, `continuum_snapshots`,
@@ -126,8 +127,7 @@ defmodule Mix.Tasks.Continuum.Gen.Migration do
   end
 
   defp source_migrations_path(repo) do
-    priv = Keyword.get(repo.config(), :priv, "priv/repo")
-    Path.join([File.cwd!(), priv, "migrations"])
+    Path.join(Mix.EctoSQL.source_repo_priv(repo), "migrations")
   end
 
   defp parse_repo(opts) do

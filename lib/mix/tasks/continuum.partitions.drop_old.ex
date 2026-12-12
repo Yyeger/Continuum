@@ -37,7 +37,9 @@ defmodule Mix.Tasks.Continuum.Partitions.DropOld do
     older_than_days = parse_older_than(opts)
     now = DateTime.utc_now()
     current_month = current_month(now)
-    cutoff_date = now |> DateTime.add(-older_than_days, :day) |> DateTime.to_date()
+
+    cutoff_date =
+      now |> Continuum.Runtime.SQL.add_utc(-older_than_days, :day) |> DateTime.to_date()
 
     expired =
       repo

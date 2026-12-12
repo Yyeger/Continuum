@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+- Preserve child results while a failed parent can retry within retention.
+  Retries that depend on deleted history return `:missing_child_history`.
+  Archive only the contiguous expired prefix of a continuation chain.
+- Check schedule ownership again when committing a workflow start or
+  updating an attempt. A stale runner cannot dispatch a cancelled occurrence.
+- Poll custom journals for completion and report explicit run ID collisions
+  as `:already_exists` when a local process already owns the ID.
+- Scope Observer history reads and replay to the selected namespaces and
+  repository. Keep the timeline available when workflow code is missing.
+- Generate migrations in the repository's Ecto directory. Doctor checks
+  default durable configuration and the lease token sequence or counter.
+  Use `--named --repo MyApp.BillingRepo` for a named runtime.
+- Replay parallel compensation batches in named queries and keep UTC leases,
+  timers and retries working during timezone provider outages.
+
+These fixes require no additional migration after v0.11.0.
+
 ## v0.11.0 — 2026-12-12 — Cron and timezone-aware schedules
 
 - Use `Continuum.schedule_cron/4` for five-field calendar rules. Non-UTC

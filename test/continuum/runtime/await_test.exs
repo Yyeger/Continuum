@@ -6,6 +6,27 @@ defmodule Continuum.Runtime.AwaitTest do
   alias Continuum.Runtime.Lease
   alias Continuum.Schema.{ActivityTask, Event, Run, Signal, Timer}
 
+  defmodule SilentJournal do
+    def get_run(_instance, run_id) do
+      {owner, run} = Agent.get(__MODULE__, & &1)
+      send(owner, {:polled, run_id, run.state})
+      run
+    end
+  end
+
+  test "an infinite await notices a custom journal transition without PubSub" do
+    owner = self()
+    id = Ecto.UUID.generate()
+
+    start_supervised!({Agent, fn -> {owner, %{state: :running}} end}, id: SilentJournal)
+    |> then(&Process.register(&1, SilentJournal))
+
+    waiter = Task.async(fn -> Continuum.await(id, :infinity, journal: SilentJournal) end)
+    assert_receive {:polled, ^id, :running}
+    Agent.update(SilentJournal, fn _ -> {owner, %{state: :completed, result: 42}} end)
+    assert {:ok, %{run_id: ^id, result: 42}} = Task.await(waiter, 1_000)
+  end
+
   defmodule SomeWorkflow do
     @moduledoc false
 

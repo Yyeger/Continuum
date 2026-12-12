@@ -60,6 +60,18 @@ end
 
 unless cluster_test? do
   Ecto.Adapters.SQL.Sandbox.mode(Continuum.Test.Repo, :manual)
+
+  # The heartbeater may still have leases to drain after the last test's
+  # sandbox checkout ends. Stop it while the host repo is still available.
+  ExUnit.after_suite(fn _result ->
+    owner = Ecto.Adapters.SQL.Sandbox.start_owner!(Continuum.Test.Repo, shared: true)
+
+    try do
+      Supervisor.stop(Continuum.Test.RuntimeSupervisor)
+    after
+      Ecto.Adapters.SQL.Sandbox.stop_owner(owner)
+    end
+  end)
 end
 
 # `--paranoid` re-replay mode: when enabled, every completed run is re-replayed

@@ -37,6 +37,7 @@ defmodule Continuum.Telemetry do
     * `[:continuum, :activity, :operated]`
     * `[:continuum, :timer, :scheduled]`
     * `[:continuum, :timer, :fired]`
+    * `[:continuum, :schedule, :claimed]`
     * `[:continuum, :schedule, :started]`
     * `[:continuum, :schedule, :retried]`
     * `[:continuum, :schedule, :failed]`
@@ -117,6 +118,7 @@ defmodule Continuum.Telemetry do
     [:continuum, :activity, :operated],
     [:continuum, :timer, :scheduled],
     [:continuum, :timer, :fired],
+    [:continuum, :schedule, :claimed],
     [:continuum, :schedule, :started],
     [:continuum, :schedule, :retried],
     [:continuum, :schedule, :failed],

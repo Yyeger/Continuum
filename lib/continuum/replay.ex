@@ -34,7 +34,8 @@ defmodule Continuum.Replay do
 
   import Ecto.Query
 
-  alias Continuum.Runtime.{Context, Instance, Journal}
+  alias Continuum.Replay.BoundedHistory
+  alias Continuum.Runtime.{Context, Instance, Journal, NamespacePrecondition}
   alias Continuum.Schema.Run
 
   @type result ::
@@ -103,6 +104,7 @@ defmodule Continuum.Replay do
   Options:
 
     * `:instance` / `:repo` — where to read from.
+    * `:namespace` — restrict lookup to a specific namespace.
     * `:snapshot` — `false` to ignore stored snapshots and replay from events
       alone. Defaults to `true`.
     * `:against` — replay against this module instead of the journaled
@@ -114,15 +116,13 @@ defmodule Continuum.Replay do
   def of_run(run_id, opts \\ []) when is_binary(run_id) do
     instance = resolve_instance(opts)
 
-    with {:ok, run} <- fetch_run(instance, run_id, opts),
-         {:ok, entrypoint} <- resolve_entrypoint(run, opts),
-         {:ok, {snapshot, events}} <- load_history(instance, run_id, entrypoint, opts) do
+    with {:ok, run, entrypoint, snapshot, events} <- load_run(instance, run_id, opts) do
       input = Continuum.DurableTerm.decode!(run.input)
 
       outcome =
         run(entrypoint, input, events,
           run_id: run_id,
-          instance: instance.name,
+          instance: instance,
           snapshot: snapshot,
           follow_journaled_entrypoint: false
         )
@@ -131,9 +131,27 @@ defmodule Continuum.Replay do
     end
   end
 
+  defp load_run(%{repo: nil}, _id, _opts), do: {:error, :no_repo}
+
+  defp load_run(instance, id, opts) do
+    # Keep the scoped run and its snapshot and suffix in the same database
+    # view, including if pruning frees the run ID for a different namespace.
+    load = fn ->
+      with {:ok, run} <- fetch_run(instance, id, opts),
+           {:ok, entrypoint} <- resolve_entrypoint(run, opts),
+           {:ok, {snapshot, events}} <- load_history(instance, id, entrypoint, opts) do
+        {:ok, run, entrypoint, snapshot, events}
+      end
+    end
+
+    if opts[:limits] || Keyword.has_key?(opts, :namespace),
+      do: BoundedHistory.read_consistently(instance.repo, load),
+      else: load.()
+  end
+
   defp load_history(instance, run_id, entrypoint, opts) do
     if opts[:limits],
-      do: Continuum.Replay.BoundedHistory.load(instance, run_id, entrypoint, opts),
+      do: BoundedHistory.load(instance, run_id, entrypoint, opts),
       else: {:ok, replay_history(instance, run_id, entrypoint, opts)}
   end
 
@@ -307,16 +325,20 @@ defmodule Continuum.Replay do
     end
   end
 
-  defp fetch_run(%{repo: nil}, _run_id, _opts), do: {:error, :no_repo}
-
   defp fetch_run(instance, run_id, opts) do
-    if opts[:limits],
-      do: Continuum.Replay.BoundedHistory.fetch_run(instance, run_id, opts[:limits]),
-      else: fetch_unbounded_run(instance, run_id)
+    if opts[:limits] do
+      with {:ok, namespace} <- NamespacePrecondition.from_options(opts) do
+        BoundedHistory.fetch_run(instance, run_id, opts[:limits], namespace: namespace)
+      end
+    else
+      with {:ok, query} <- NamespacePrecondition.scope(Run, opts) do
+        fetch_unbounded_run(instance, run_id, query)
+      end
+    end
   end
 
-  defp fetch_unbounded_run(instance, run_id) do
-    case instance.repo.one(from(r in Run, where: r.id == ^run_id)) do
+  defp fetch_unbounded_run(instance, run_id, query) do
+    case instance.repo.one(from(r in query, where: r.id == ^run_id)) do
       nil -> {:error, {:run_not_found, run_id}}
       run -> {:ok, run}
     end

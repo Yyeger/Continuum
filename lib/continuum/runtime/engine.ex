@@ -250,6 +250,14 @@ defmodule Continuum.Runtime.Engine do
     end
   end
 
+  # The journal behaviour guarantees get_run/2, but only the built-in
+  # adapters guarantee a terminal PubSub message. In particular, :infinity
+  # must not turn a custom adapter's lack of a notification into a deadlock.
+  defp do_await(instance, run_id, deadline, journal)
+       when not is_durable_journal(journal) and journal != Continuum.Runtime.Journal.InMemory do
+    poll_until(instance, run_id, deadline, journal)
+  end
+
   defp do_await(instance, run_id, deadline, journal) do
     case subscribe_run(instance, run_id) do
       :ok ->
@@ -1121,6 +1129,7 @@ defmodule Continuum.Runtime.Engine do
 
   defp start_lease_opts(journal, instance, opts) when is_durable_journal(journal) do
     [
+      schedule_claim: Keyword.get(opts, :schedule_claim),
       owner: Keyword.get_lazy(opts, :lease_owner, fn -> Lease.owner(instance.name) end),
       ttl_seconds: Keyword.get(opts, :lease_ttl_seconds, 30)
     ]

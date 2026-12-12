@@ -83,6 +83,18 @@ defmodule Continuum.IngressTest do
     assert {:ok, %{state: :completed, result: :done}} = Continuum.await(run_id)
   end
 
+  test "a live run ID conflict cannot masquerade as an idempotency key match" do
+    for journal <- [InMemory, Postgres] do
+      opts = [journal: journal, run_id: Ecto.UUID.generate()]
+      assert {:ok, id} = Continuum.start(WaitingFlow, %{}, opts)
+
+      assert {:error, :already_exists} =
+               Continuum.start_unique(WaitingFlow, %{}, [idempotency_key: "other"] ++ opts)
+
+      assert :ok = Continuum.cancel(id, opts)
+    end
+  end
+
   test "signal delivery IDs create one durable mailbox entry" do
     run_id = Ecto.UUID.generate()
     :ok = Postgres.start_run(Instance.default(), run_id, WaitingFlow, %{})

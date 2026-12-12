@@ -19,7 +19,7 @@ defmodule Continuum.Runtime.Effect do
   deterministic primitives (`Continuum.now/0`, `Continuum.uuid4/0`, etc.).
   """
 
-  alias Continuum.{Runtime.Context, Telemetry}
+  alias Continuum.{Runtime.Context, Runtime.SQL, Telemetry}
   import Continuum.Runtime.Journal, only: [is_durable_journal: 1]
   require Logger
 
@@ -913,7 +913,7 @@ defmodule Continuum.Runtime.Effect do
 
     fires_at =
       DateTime.utc_now()
-      |> DateTime.add(ms, :millisecond)
+      |> SQL.add_utc(ms, :millisecond)
       |> DateTime.truncate(:microsecond)
 
     event = %{
@@ -951,7 +951,7 @@ defmodule Continuum.Runtime.Effect do
 
     fires_at =
       DateTime.utc_now()
-      |> DateTime.add(ms, :millisecond)
+      |> SQL.add_utc(ms, :millisecond)
       |> DateTime.truncate(:microsecond)
 
     event = %{
@@ -1231,7 +1231,7 @@ defmodule Continuum.Runtime.Effect do
     {ctx, items} = parallel_compensation_items(ctx, stack, command_base)
     Context.put(ctx)
 
-    if Continuum.Runtime.Journal.durable?(ctx.journal) do
+    if parallel_compensation_batch?(ctx) do
       do_parallel_compensations(items)
     else
       Enum.each(items, fn item ->
@@ -1240,6 +1240,14 @@ defmodule Continuum.Runtime.Effect do
       end)
     end
   end
+
+  # Durable batches record every schedule before their unordered results.
+  # Inline histories contain only results. Read-only replay must distinguish
+  # the two without opting into the durable adapter's live write path.
+  defp parallel_compensation_batch?(%{journal: Continuum.Runtime.Journal.ReadOnly} = ctx),
+    do: match?(%{type: :compensation_scheduled}, history_event(ctx, ctx.cursor))
+
+  defp parallel_compensation_batch?(ctx), do: Continuum.Runtime.Journal.durable?(ctx.journal)
 
   defp parallel_compensation_items(ctx, stack, command_base) do
     Enum.map_reduce(Enum.with_index(stack), ctx, fn {{target_id, mfa}, index}, acc ->
@@ -1294,6 +1302,9 @@ defmodule Continuum.Runtime.Effect do
       expected: step,
       actual: {:compensate_all, :parallel, length(items)}
   end
+
+  defp live_parallel_compensations!(%{journal: Continuum.Runtime.Journal.ReadOnly} = ctx, _items),
+    do: refuse_live!(ctx, {:compensate_all, :parallel})
 
   defp live_parallel_compensations!(ctx, items) do
     scheduled =
@@ -2424,7 +2435,7 @@ defmodule Continuum.Runtime.Effect do
 
         fires_at =
           DateTime.utc_now()
-          |> DateTime.add(ms, :millisecond)
+          |> SQL.add_utc(ms, :millisecond)
           |> DateTime.truncate(:microsecond)
 
         %{

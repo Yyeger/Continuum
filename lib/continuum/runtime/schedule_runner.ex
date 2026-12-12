@@ -8,8 +8,8 @@ defmodule Continuum.Runtime.ScheduleRunner do
 
   alias Continuum.Activity.Policy
   alias Continuum.DurableTerm
-  alias Continuum.Runtime.{Engine, Instance, SQL}
-  alias Continuum.Schema.{Run, Schedule}
+  alias Continuum.Runtime.{Engine, Instance, ScheduleClaim, SQL}
+  alias Continuum.Schema.Run
 
   @default_interval_ms 1_000
   @default_batch_size 25
@@ -165,8 +165,11 @@ defmodule Continuum.Runtime.ScheduleRunner do
   end
 
   defp start_schedule(instance, schedule) do
+    notify(instance, schedule, :claimed)
+
     case existing_start(instance.repo, schedule) || start_new(instance, schedule) do
-      :ok -> mark_started(instance, schedule)
+      :started -> notify(instance, schedule, :started)
+      :ok -> recover_started(instance, schedule)
       {:collision, reason} -> give_up(instance, schedule, inspect(reason))
       {:error, reason} -> retry_later(instance, schedule, reason)
     end
@@ -210,6 +213,7 @@ defmodule Continuum.Runtime.ScheduleRunner do
         instance: instance,
         journal: Continuum.Runtime.Journal.for_repo(instance.repo),
         run_id: schedule.run_id,
+        schedule_claim: {schedule.id, schedule.attempt},
         namespace: schedule.namespace,
         attributes: decode_attributes(schedule.attributes),
         trace_context: schedule.trace_context,
@@ -218,7 +222,7 @@ defmodule Continuum.Runtime.ScheduleRunner do
 
       case Engine.start_run(entrypoint, input, opts) do
         {:ok, _run_id} ->
-          :ok
+          :started
 
         {:error, reason} ->
           existing_start(instance.repo, schedule) || start_error(schedule, reason)
@@ -241,19 +245,25 @@ defmodule Continuum.Runtime.ScheduleRunner do
   defp decode_attributes(attrs) when is_binary(attrs), do: Jason.decode!(attrs)
   defp decode_attributes(attrs), do: attrs
 
-  defp mark_started(instance, schedule) do
-    instance.repo.update_all(
-      from(s in Schedule, where: s.id == ^schedule.id and s.state == "starting"),
-      set: [state: "started", started_at: DateTime.utc_now(), last_error: nil]
-    )
-
-    :telemetry.execute([:continuum, :schedule, :started], %{}, %{
-      instance: instance.name,
-      schedule_id: schedule.id,
-      run_id: schedule.run_id
-    })
+  # Recover runs committed by older runners before their schedule update.
+  defp recover_started(instance, schedule) do
+    if ScheduleClaim.mark_started(instance.repo, schedule),
+      do: notify(instance, schedule, :started)
   end
 
+  defp notify(instance, schedule, event, measurements \\ %{}, extra \\ %{}) do
+    metadata = %{
+      instance: instance.name,
+      schedule_id: schedule.id,
+      run_id: schedule.run_id,
+      attempt: schedule.attempt
+    }
+
+    :telemetry.execute([:continuum, :schedule, event], measurements, Map.merge(metadata, extra))
+  end
+
+  # A stale claim can also mean the loaded workflow's metadata changed.
+  # The conditional updates ignore lost attempts but bound retries for owned ones.
   defp retry_later(instance, schedule, reason) do
     error = inspect(reason, limit: 20, printable_limit: 2_000)
 
@@ -262,43 +272,34 @@ defmodule Continuum.Runtime.ScheduleRunner do
     else
       backoff_ms = Policy.backoff_ms(@retry_policy, schedule.attempt)
 
-      instance.repo.update_all(
-        from(s in Schedule, where: s.id == ^schedule.id and s.state == "starting"),
-        set: [
-          state: "scheduled",
-          scheduled_at: DateTime.utc_now() |> SQL.add_utc(backoff_ms, :millisecond),
-          last_error: error
-        ]
-      )
+      changes = [
+        state: "scheduled",
+        scheduled_at: SQL.add_utc(SQL.utc_now(), backoff_ms, :millisecond),
+        last_error: error
+      ]
 
-      :telemetry.execute([:continuum, :schedule, :retried], %{backoff_ms: backoff_ms}, %{
-        instance: instance.name,
-        schedule_id: schedule.id,
-        run_id: schedule.run_id,
-        attempt: schedule.attempt,
-        error: error
-      })
+      case instance.repo.update_all(ScheduleClaim.owned(schedule), set: changes) do
+        {1, _} -> notify(instance, schedule, :retried, %{backoff_ms: backoff_ms}, %{error: error})
+        {0, _} -> :ok
+      end
     end
   end
 
   defp give_up(instance, schedule, error) do
-    instance.repo.update_all(
-      from(s in Schedule, where: s.id == ^schedule.id and s.state == "starting"),
-      set: [state: "failed", last_error: error]
-    )
+    changes = [state: "failed", last_error: error]
 
-    Logger.error(
-      "Continuum schedule #{schedule.id} failed to start after " <>
-        "#{schedule.attempt} attempts: #{error}"
-    )
+    case instance.repo.update_all(ScheduleClaim.owned(schedule), set: changes) do
+      {1, _} ->
+        Logger.error(
+          "Continuum schedule #{schedule.id} failed to start after " <>
+            "#{schedule.attempt} attempts: #{error}"
+        )
 
-    :telemetry.execute([:continuum, :schedule, :failed], %{}, %{
-      instance: instance.name,
-      schedule_id: schedule.id,
-      run_id: schedule.run_id,
-      attempt: schedule.attempt,
-      error: error
-    })
+        notify(instance, schedule, :failed, %{}, %{error: error})
+
+      {0, _} ->
+        :ok
+    end
   end
 
   defp schedule_poll(delay), do: Process.send_after(self(), :poll, delay)

@@ -183,7 +183,7 @@ defmodule Continuum.Runtime.SQL do
     ensure_iso8601_storage!()
 
     datetime
-    |> DateTime.shift_zone!("Etc/UTC")
+    |> DateTime.shift_zone!("Etc/UTC", Calendar.UTCOnlyTimeZoneDatabase)
     |> usec()
     |> DateTime.to_iso8601()
   end
@@ -202,7 +202,9 @@ defmodule Continuum.Runtime.SQL do
         datetime
 
       {:error, _reason} ->
-        value |> NaiveDateTime.from_iso8601!() |> DateTime.from_naive!("Etc/UTC")
+        value
+        |> NaiveDateTime.from_iso8601!()
+        |> DateTime.from_naive!("Etc/UTC", Calendar.UTCOnlyTimeZoneDatabase)
     end
   end
 

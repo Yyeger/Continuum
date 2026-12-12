@@ -144,7 +144,7 @@ defmodule Continuum.Runtime.Lease do
           owner,
           token,
           SQL.timestamp(repo, now),
-          SQL.timestamp(repo, DateTime.add(now, ttl_seconds, :second)),
+          SQL.timestamp(repo, SQL.add_utc(now, ttl_seconds, :second)),
           run_id
         ]
       )
@@ -245,7 +245,7 @@ defmodule Continuum.Runtime.Lease do
           owner,
           token,
           SQL.timestamp(repo, now),
-          SQL.timestamp(repo, DateTime.add(now, ttl_seconds, :second))
+          SQL.timestamp(repo, SQL.add_utc(now, ttl_seconds, :second))
         ]
     end
   end
@@ -319,7 +319,7 @@ defmodule Continuum.Runtime.Lease do
 
     params = [
       SQL.timestamp(repo, now),
-      SQL.timestamp(repo, DateTime.add(now, ttl_seconds, :second)),
+      SQL.timestamp(repo, SQL.add_utc(now, ttl_seconds, :second)),
       claims
     ]
 

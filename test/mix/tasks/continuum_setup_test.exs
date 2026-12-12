@@ -4,6 +4,10 @@ defmodule Mix.Tasks.Continuum.SetupTest do
   alias Continuum.Schema.Run
   alias Continuum.Test.SQLiteRepo
 
+  defmodule BillingRepo do
+    use Ecto.Repo, otp_app: :continuum, adapter: Ecto.Adapters.Postgres
+  end
+
   setup do
     shell = Mix.shell()
     Mix.shell(Mix.Shell.Process)
@@ -29,6 +33,22 @@ defmodule Mix.Tasks.Continuum.SetupTest do
         assert_received {:mix_shell, :info, ["Found a Continuum migration." <> _]}
       end)
     end
+  end
+
+  @tag :tmp_dir
+  test "installation and upgrades use Ecto's repository-specific migrations path", %{tmp_dir: dir} do
+    File.cd!(dir, fn ->
+      args = ["--repo", inspect(BillingRepo)]
+      Mix.Task.rerun("continuum.install", args)
+      Mix.Task.rerun("continuum.install", args)
+      Mix.Task.rerun("continuum.gen.migration", args ++ ["--from", "0.10.0"])
+      assert [_] = Path.wildcard("priv/billing_repo/migrations/*_create_continuum_tables.exs")
+
+      assert [_] =
+               Path.wildcard("priv/billing_repo/migrations/*_add_continuum_cron_schedules.exs")
+
+      refute File.exists?("priv/repo")
+    end)
   end
 
   test "doctor checks the selected repo, configuration and required versions" do
@@ -69,9 +89,47 @@ defmodule Mix.Tasks.Continuum.SetupTest do
              Enum.filter(Continuum.Setup.check(Repo), &String.starts_with?(&1, "Missing"))
   end
 
+  test "doctor rejects a missing default repo even with an explicit database" do
+    old = Application.fetch_env!(:continuum, :repo)
+    on_exit(fn -> Application.put_env(:continuum, :repo, old) end)
+    Application.delete_env(:continuum, :repo)
+    args = ["--repo", inspect(Repo)]
+    assert_raise Mix.Error, ~r/checks failed/, fn -> Mix.Task.rerun("continuum.doctor", args) end
+    assert_received {:mix_shell, :error, ["Set config :continuum, repo:" <> _]}
+    Mix.Task.rerun("continuum.doctor", ["--named" | args])
+    assert_received {:mix_shell, :info, ["Continuum database and version checks passed" <> _]}
+  end
+
+  test "doctor requires the PostgreSQL lease sequence" do
+    Repo.query!("DROP SEQUENCE continuum_lease_token_seq")
+
+    assert Enum.any?(
+             Continuum.Setup.check(Repo),
+             &String.contains?(&1, "continuum_lease_token_seq")
+           )
+  end
+
   @tag :sqlite
-  test "doctor accepts a current SQLite installation" do
+  test "doctor requires the SQLite counter and leaves its value unchanged" do
     Continuum.Test.SQLiteCase.reset!()
-    assert [] == Continuum.Setup.check(SQLiteRepo)
+
+    assert {:error, :rolled_back} =
+             SQLiteRepo.transaction(fn ->
+               statement = "SELECT value FROM continuum_sequences WHERE name = 'lease_token'"
+               before = SQLiteRepo.query!(statement).rows
+               assert [] == Continuum.Setup.check(SQLiteRepo, named: true)
+               assert SQLiteRepo.query!(statement).rows == before
+               SQLiteRepo.query!("DELETE FROM continuum_sequences")
+
+               assert ["Missing or invalid SQLite lease_token" <> _] =
+                        Continuum.Setup.check(SQLiteRepo, named: true)
+
+               SQLiteRepo.query!("DROP TABLE continuum_sequences")
+
+               assert ["Missing or invalid SQLite lease_token" <> _] =
+                        Continuum.Setup.check(SQLiteRepo, named: true)
+
+               SQLiteRepo.rollback(:rolled_back)
+             end)
   end
 end

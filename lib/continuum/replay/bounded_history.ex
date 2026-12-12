@@ -6,6 +6,33 @@ defmodule Continuum.Replay.BoundedHistory do
   alias Continuum.Runtime.SQL
   alias Continuum.Schema.{Event, Run, Snapshot}
 
+  # A manual retry can replace a snapshot and change the suffix, or pruning
+  # can remove a run between reads. Capture one view, then release the
+  # connection before invoking any workflow code.
+  def read_consistently(repo, fun) do
+    cond do
+      repo.in_transaction?() ->
+        fun.()
+
+      SQL.sqlite?(repo) ->
+        {:ok, data} = repo.transaction(fun, mode: :deferred)
+        data
+
+      true ->
+        {:ok, data} =
+          repo.transaction(fn ->
+            # A sandbox checkout already owns its outer transaction.
+            if repo.config()[:pool] != Ecto.Adapters.SQL.Sandbox do
+              repo.query!("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            end
+
+            fun.()
+          end)
+
+        data
+    end
+  end
+
   # The CASE expressions apply size limits in the database before transferring
   # payloads to the replay process. Checking sizes after repo.get/all would
   # already have allocated an arbitrarily large history in the caller. The

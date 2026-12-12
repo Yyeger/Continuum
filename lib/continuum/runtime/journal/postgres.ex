@@ -157,6 +157,7 @@ defmodule Continuum.Runtime.Journal.Postgres do
 
     result =
       transaction(fn ->
+        Continuum.Runtime.ScheduleClaim.consume!(repo(), lease_opts[:schedule_claim], changeset)
         reserve_ingress_key!(namespace, workflow, idempotency_key, run_id)
 
         with {:ok, _run} <-
@@ -212,7 +213,7 @@ defmodule Continuum.Runtime.Journal.Postgres do
               lease_token: token,
               lease_acquired_at: now,
               lease_heartbeat_at: now,
-              lease_expires_at: DateTime.add(now, ttl_seconds, :second)
+              lease_expires_at: SQL.add_utc(now, ttl_seconds, :second)
             ]
           )
 
@@ -1201,6 +1202,72 @@ defmodule Continuum.Runtime.Journal.Postgres do
     end)
   end
 
+  # Both preview and execution must see the same replay tail. The executing
+  # transaction also holds the parent lock used by pruning and archival.
+  @doc false
+  def validate_retry_history(repo, task, lock? \\ false) do
+    failure_seq = task.seq + 1
+
+    query =
+      from(e in Event,
+        where: e.run_id == ^task.run_id and e.seq == ^failure_seq,
+        select: e.event_type
+      )
+
+    terminal = repo.one(if lock?, do: SQL.for_update(query, repo), else: query)
+    max_seq = repo.one(from(e in Event, where: e.run_id == ^task.run_id, select: max(e.seq)))
+
+    if terminal == "activity_failed" and max_seq == failure_seq,
+      do: validate_retry_children(repo, task.run_id),
+      else: {:error, :failure_not_replay_tail}
+  end
+
+  # Replay already has the outcome of every child whose terminal event was
+  # journaled by this parent. For all other starts it may still need the
+  # child row. A surviving continuation retains the original correlation ID
+  # even if its earlier cycles have been archived.
+  defp validate_retry_children(repo, parent_id) do
+    pending =
+      from(e in Event,
+        where: e.run_id == ^parent_id,
+        where: e.event_type in ~w(child_started child_completed child_failed child_cancelled),
+        order_by: e.seq,
+        select: {e.event_type, e.payload}
+      )
+      |> repo.all()
+      |> Enum.reduce_while(MapSet.new(), &track_retry_child/2)
+
+    cond do
+      pending == :invalid -> {:error, :invalid_child_history}
+      MapSet.size(pending) == 0 -> :ok
+      true -> check_child_chains(repo, parent_id, pending)
+    end
+  end
+
+  defp track_retry_child({type, payload}, pending) do
+    case DurableTerm.decode(payload) do
+      {:ok, %{child_run_id: id}} when is_binary(id) ->
+        if type == "child_started",
+          do: {:cont, MapSet.put(pending, id)},
+          else: {:cont, MapSet.delete(pending, id)}
+
+      _ ->
+        {:halt, :invalid}
+    end
+  end
+
+  defp check_child_chains(repo, parent_id, pending) do
+    available =
+      from(r in Run,
+        where: r.parent_run_id == ^parent_id,
+        select: {r.correlation_id, r.id}
+      )
+      |> repo.all()
+      |> MapSet.new(fn {root, id} -> root || id end)
+
+    if MapSet.subset?(pending, available), do: :ok, else: {:error, :missing_child_history}
+  end
+
   defp retry_discarded_activity_with_repo!(task_id, policy, operator, reason) do
     result =
       transaction(fn ->
@@ -1235,22 +1302,13 @@ defmodule Continuum.Runtime.Journal.Postgres do
           true -> :ok
         end
 
-        terminal =
-          repo().one(
-            for_update(
-              from(e in Event, where: e.run_id == ^task.run_id and e.seq == ^(task.seq + 1))
-            )
-          )
-
-        max_seq =
-          repo().one(from(e in Event, where: e.run_id == ^task.run_id, select: max(e.seq)))
-
-        unless terminal && terminal.event_type == "activity_failed" && max_seq == terminal.seq do
-          repo().rollback(:failure_not_replay_tail)
+        case validate_retry_history(repo(), task, true) do
+          :ok -> :ok
+          {:error, reason} -> repo().rollback(reason)
         end
 
         successor_id = Ecto.UUID.generate()
-        retry_seq = terminal.seq + 1
+        retry_seq = task.seq + 2
 
         successor =
           source
@@ -1391,7 +1449,7 @@ defmodule Continuum.Runtime.Journal.Postgres do
               )
 
             :sqlite ->
-              available_at = DateTime.add(SQL.utc_now(), backoff_ms, :millisecond)
+              available_at = SQL.add_utc(SQL.utc_now(), backoff_ms, :millisecond)
               update(query, set: [available_at: ^available_at])
           end
 
@@ -2678,7 +2736,7 @@ defmodule Continuum.Runtime.Journal.Postgres do
   """
   def release_unknown_version!(%Instance{} = instance, run_id, lease_token) do
     backoff_until =
-      DateTime.add(DateTime.utc_now(), @unknown_version_backoff_ms, :millisecond)
+      SQL.add_utc(DateTime.utc_now(), @unknown_version_backoff_ms, :millisecond)
 
     with_repo(instance, fn ->
       :ok =
@@ -2761,7 +2819,7 @@ defmodule Continuum.Runtime.Journal.Postgres do
 
       :sqlite ->
         retention_until =
-          if retention_ms, do: DateTime.add(SQL.utc_now(), retention_ms, :millisecond)
+          if retention_ms, do: SQL.add_utc(SQL.utc_now(), retention_ms, :millisecond)
 
         repo().update_all(from(r in Run, where: r.id == ^run_id),
           set: [retention_until: retention_until]

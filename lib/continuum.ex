@@ -217,7 +217,11 @@ defmodule Continuum do
   """
   @spec start(workflow_module(), input(), keyword()) :: {:ok, run_id()} | {:error, term()}
   def start(workflow_module, input, opts \\ []) do
-    Continuum.Runtime.Engine.start_run(workflow_module, input, opts)
+    Continuum.Runtime.Engine.start_run(
+      workflow_module,
+      input,
+      Keyword.delete(opts, :schedule_claim)
+    )
   end
 
   @doc """
@@ -236,7 +240,8 @@ defmodule Continuum do
     with :ok <- validate_unique_key(:idempotency_key, Keyword.get(opts, :idempotency_key)) do
       case start(workflow_module, input, opts) do
         {:ok, run_id} -> {:ok, run_id, :started}
-        {:error, {:already_started, run_id}} -> {:ok, run_id, :existing}
+        {:error, {:already_started, run_id}} when is_binary(run_id) -> {:ok, run_id, :existing}
+        {:error, {:already_started, pid}} when is_pid(pid) -> {:error, :already_exists}
         {:error, _reason} = error -> error
       end
     end

@@ -127,7 +127,11 @@ defmodule Continuum.ActivityOperations do
   end
 
   @doc since: "0.6.2"
-  @doc "Appends and schedules a manual retry with a validated replacement policy. Dry-run by default."
+  @doc """
+  Appends and schedules a manual retry with a validated replacement policy.
+  Dry-run by default. Returns `{:error, :missing_child_history}` if an
+  unawaited child has already been pruned.
+  """
   @spec retry(binary(), keyword()) :: {:ok, map()} | {:error, term()}
   def retry(task_id, opts \\ []) when is_binary(task_id) do
     with {:ok, instance} <- repo_instance(opts),
@@ -231,24 +235,7 @@ defmodule Continuum.ActivityOperations do
         {:error, :already_retried}
 
       true ->
-        terminal =
-          repo.one(
-            from(e in Continuum.Schema.Event,
-              where: e.run_id == ^task.run_id and e.seq == ^(task.seq + 1)
-            )
-          )
-
-        max_seq =
-          repo.one(
-            from(e in Continuum.Schema.Event,
-              where: e.run_id == ^task.run_id,
-              select: max(e.seq)
-            )
-          )
-
-        if terminal && terminal.event_type == "activity_failed" && max_seq == terminal.seq,
-          do: :ok,
-          else: {:error, :failure_not_replay_tail}
+        Postgres.validate_retry_history(repo, task)
     end
   end
 

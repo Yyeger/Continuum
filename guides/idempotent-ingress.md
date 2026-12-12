@@ -25,6 +25,10 @@ all retries. Keys are scoped by namespace and workflow and remain attached to
 the root run for its full lifetime. `Continuum.start/3` also accepts
 `:idempotency_key`, returning `{:error, {:already_started, run_id}}` on conflict.
 
+If you supply a run ID that a local workflow process already owns,
+`start_unique/3` returns `{:error, :already_exists}`. Omit the run ID and
+reuse the idempotency key to retry a start.
+
 ## Atomic application transactions
 
 Use `Continuum.Multi.enqueue/5` when the business record and workflow must

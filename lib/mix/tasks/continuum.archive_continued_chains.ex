@@ -5,16 +5,16 @@ defmodule Mix.Tasks.Continuum.ArchiveContinuedChains do
       mix continuum.archive_continued_chains --repo MyApp.Repo --older-than 30d
       mix continuum.archive_continued_chains --repo MyApp.Repo --older-than 30d --execute
 
-  The task is a dry run by default. v0.4 performs deletion, not archival into a
-  separate table. A run is eligible only when it is a completed non-tail cycle,
-  older than the cutoff, past `retention_until`, and not part of a child chain
-  whose parent is still non-terminal. Consumed signal delivery IDs stay with
-  the surviving chain, with their original payloads erased.
+  The task previews deletions by default. It deletes a contiguous prefix of
+  completed, expired non-tail cycles older than the cutoff. Child chains of
+  live or unexpired retryable parents are protected. Consumed signal delivery IDs stay
+  with the surviving chain, with their original payloads erased.
   """
   use Mix.Task
 
   import Ecto.Query
 
+  alias Continuum.Pruner
   alias Continuum.Runtime.SQL
 
   alias Continuum.Schema.{
@@ -29,7 +29,6 @@ defmodule Mix.Tasks.Continuum.ArchiveContinuedChains do
   }
 
   @shortdoc "Deletes expired non-tail continue_as_new chain runs"
-  @non_terminal_states ~w(running suspended stuck_unknown_version)
 
   @impl true
   def run(args) do
@@ -52,81 +51,57 @@ defmodule Mix.Tasks.Continuum.ArchiveContinuedChains do
     end)
 
     unless dry_run? do
-      deleted = delete_run_ids(repo, run_ids)
+      deleted = delete_run_ids(repo, run_ids, days)
       Mix.shell().info("Deleted #{deleted} continuum_runs rows")
     end
   end
 
+  # Follow links from the oldest surviving cycle. A retained predecessor
+  # must keep every link to the tail, even when retention changes between
+  # workflow versions or several cycles share the same timestamp.
   defp candidate_run_ids(repo, days) do
-    if SQL.sqlite?(repo),
-      do: sqlite_candidate_run_ids(repo, days),
-      else: postgres_candidate_run_ids(repo, days)
-  end
+    {cutoff_sql, now_sql, params} =
+      case SQL.dialect(repo) do
+        :postgres ->
+          {"now() - ($1::int * interval '1 day')", "now()", [days]}
 
-  defp sqlite_candidate_run_ids(repo, days) do
-    now = SQL.utc_now()
-    cutoff = DateTime.add(now, -days * 86_400, :second)
+        :sqlite ->
+          now = SQL.utc_now()
+          cutoff = SQL.add_utc(now, -days * 86_400, :second)
+          {"$1", "$2", [SQL.timestamp(repo, cutoff), SQL.timestamp(repo, now)]}
+      end
 
-    %{rows: rows} =
-      repo.query!(
-        """
-        SELECT r.id
-        FROM continuum_runs r
-        WHERE r.state = 'completed'
-          AND r.completed_at < ?1
-          AND r.retention_until IS NOT NULL
-          AND r.retention_until < ?2
-          AND EXISTS (
-            SELECT 1
-            FROM continuum_runs successor
-            WHERE successor.continued_from_run_id = r.id
-          )
-          AND NOT EXISTS (
-            SELECT 1
-            FROM continuum_runs chain_run
-            JOIN continuum_runs parent ON parent.id = chain_run.parent_run_id
-            WHERE chain_run.correlation_id = r.correlation_id
-              AND parent.state IN (SELECT value FROM json_each(?3))
-          )
-        ORDER BY r.correlation_id, r.completed_at, r.id
-        """,
-        [
-          SQL.timestamp(repo, cutoff),
-          SQL.timestamp(repo, now),
-          Jason.encode!(@non_terminal_states)
-        ]
+    sql = """
+    WITH RECURSIVE eligible AS (
+      SELECT r.id, r.continued_from_run_id
+      FROM continuum_runs r
+      WHERE r.state = 'completed'
+        AND r.completed_at < #{cutoff_sql}
+        AND r.retention_until < #{now_sql}
+        AND EXISTS (
+          SELECT 1 FROM continuum_runs successor
+          WHERE successor.continued_from_run_id = r.id
+        )
+        AND NOT EXISTS (
+          SELECT 1
+          FROM continuum_runs member
+          JOIN (#{Pruner.protected_parents_sql(now_sql)}) parent ON parent.id = member.parent_run_id
+          WHERE member.correlation_id = r.correlation_id
+        )
+    ), prefix AS (
+      SELECT e.id FROM eligible e
+      WHERE NOT EXISTS (
+        SELECT 1 FROM continuum_runs predecessor
+        WHERE predecessor.id = e.continued_from_run_id
       )
+      UNION ALL
+      SELECT e.id FROM eligible e
+      JOIN prefix ON prefix.id = e.continued_from_run_id
+    )
+    SELECT #{SQL.text_id(repo, "id")} FROM prefix ORDER BY id
+    """
 
-    Enum.map(rows, fn [run_id] -> run_id end)
-  end
-
-  defp postgres_candidate_run_ids(repo, days) do
-    %{rows: rows} =
-      repo.query!(
-        """
-        SELECT r.id::text
-        FROM continuum_runs r
-        WHERE r.state = 'completed'
-          AND r.completed_at < (now() - ($1::int * interval '1 day'))
-          AND r.retention_until IS NOT NULL
-          AND r.retention_until < now()
-          AND EXISTS (
-            SELECT 1
-            FROM continuum_runs successor
-            WHERE successor.continued_from_run_id = r.id
-          )
-          AND NOT EXISTS (
-            SELECT 1
-            FROM continuum_runs chain_run
-            JOIN continuum_runs parent ON parent.id = chain_run.parent_run_id
-            WHERE chain_run.correlation_id = r.correlation_id
-              AND parent.state = ANY($2)
-          )
-        ORDER BY r.correlation_id, r.completed_at, r.id
-        """,
-        [days, @non_terminal_states]
-      )
-
+    %{rows: rows} = SQL.query!(repo, sql, params)
     Enum.map(rows, fn [run_id] -> run_id end)
   end
 
@@ -160,10 +135,19 @@ defmodule Mix.Tasks.Continuum.ArchiveContinuedChains do
     repo.aggregate(from(row in schema, where: row.run_id in ^run_ids), :count)
   end
 
-  defp delete_run_ids(_repo, []), do: 0
+  defp delete_run_ids(_repo, [], _days), do: 0
 
-  defp delete_run_ids(repo, run_ids) do
+  defp delete_run_ids(repo, run_ids, days) do
     SQL.transaction(repo, fn ->
+      Pruner.lock_parents!(repo, run_ids)
+
+      from(r in Run, where: r.id in ^run_ids, order_by: r.id, select: r.id)
+      |> SQL.for_update(repo)
+      |> repo.all()
+
+      eligible = MapSet.new(candidate_run_ids(repo, days))
+      unless Enum.all?(run_ids, &MapSet.member?(eligible, &1)), do: repo.rollback(:plan_changed)
+
       preserve_signal_keys(repo, run_ids)
       delete_all(repo, Event, run_ids)
       delete_all(repo, Snapshot, run_ids)

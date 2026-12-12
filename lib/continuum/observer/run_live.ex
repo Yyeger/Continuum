@@ -48,6 +48,9 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
     @impl true
     def handle_event(_event, _params, %{assigns: %{run: nil}} = socket), do: {:noreply, socket}
 
+    def handle_event(event, _params, %{assigns: %{signal_contracts: :unavailable}} = socket)
+        when event in ["signal", "preview-retry", "confirm-retry"], do: {:noreply, socket}
+
     def handle_event(event, _params, %{assigns: %{scope: %{read_only: true}}} = socket)
         when event not in ["replay", "load-events", "load-children"], do: {:noreply, socket}
 
@@ -181,10 +184,14 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
             <button :if={@child_cursor} phx-click="load-children">More children</button>
           </section>
 
+          <p :if={@signal_contracts == :unavailable} id="co-version-warning" role="status">
+            This workflow version is unavailable on this node. Load the recorded version to send signals or retry activities.
+          </p>
+
           <section class="co-actions" :if={!@scope.read_only && @run.state in [:running, :suspended]}>
             <button id="co-cancel-run" phx-click="cancel" class="co-secondary" data-confirm="Cancel this workflow run?">Cancel run</button>
 
-            <form id="co-signal-form" phx-submit="signal" class="co-signal-form">
+            <form :if={@signal_contracts != :unavailable} id="co-signal-form" phx-submit="signal" class="co-signal-form">
               <select :if={is_map(@signal_contracts)} name="signal[name]" aria-label="Signal name">
                 <option value="">Select signal</option>
                 <option :for={{name, validator} <- @signal_contracts} value={name}>
@@ -208,7 +215,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
                     <strong><%= activity.state %></strong>
                     <span>attempt <%= activity.attempt %></span>
                   </header>
-                  <form :if={!@scope.read_only && @run.state == :failed && activity.state in [:discarded, :dead_lettered]}
+                  <form :if={!@scope.read_only && @signal_contracts != :unavailable && @run.state == :failed && activity.state in [:discarded, :dead_lettered]}
                         id={"co-retry-#{activity.id}"} class="co-toolbar" phx-submit="preview-retry">
                     <input type="hidden" name="task_id" value={activity.id} />
                     <input name="reason" placeholder="Reason for retry" aria-label="Reason for retry" maxlength="500" required />
@@ -332,7 +339,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
       with {:ok, run} <- Continuum.Observer.get_run(run_id, opts),
            {:ok, event_page} <- Continuum.Observer.list_events(run_id, opts),
            {:ok, activities} <- Continuum.Observer.list_activity_tasks(run_id, opts),
-           {:ok, signal_contracts} <- Continuum.Observer.signal_contracts(run_id, opts) do
+           {:ok, signal_contracts} <- load_contracts(run_id, opts) do
         socket
         |> assign(
           run: run,
@@ -340,7 +347,8 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
           event_cursor: event_page.next_cursor,
           activities: activities,
           signal_contracts: signal_contracts,
-          attempts: Dashboard.attempts(instance, run_id, event_page.entries),
+          retry_plan: if(signal_contracts != :unavailable, do: socket.assigns.retry_plan),
+          attempts: Dashboard.attempts(instance, run, event_page.entries),
           waiting: Dashboard.waits(instance, [run])[run_id],
           relatives: Dashboard.relatives(instance, run),
           children: [],
@@ -350,6 +358,13 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
       else
         {:error, :not_found} -> assign(socket, :run, nil)
         {:error, _} -> socket |> assign(:run, nil) |> put_flash(:error, "Run data unavailable.")
+      end
+    end
+
+    defp load_contracts(run_id, opts) do
+      case Continuum.Observer.signal_contracts(run_id, opts) do
+        {:error, :unknown_version} -> {:ok, :unavailable}
+        result -> result
       end
     end
 
@@ -381,7 +396,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
       case Continuum.Observer.list_events(socket.assigns.run_id, opts) do
         {:ok, event_page} ->
           attempts =
-            Dashboard.attempts(socket.assigns.instance, socket.assigns.run_id, event_page.entries)
+            Dashboard.attempts(socket.assigns.instance, socket.assigns.run, event_page.entries)
 
           socket
           |> assign(:attempts, Map.merge(socket.assigns.attempts, attempts))

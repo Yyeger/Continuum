@@ -187,7 +187,7 @@ defmodule Continuum.Runtime.ActivityWorker do
           {"clock_timestamp() + make_interval(secs => $5)", [task_lease_ttl_seconds()]}
 
         :sqlite ->
-          expires_at = DateTime.add(SQL.utc_now(), task_lease_ttl_seconds(), :second)
+          expires_at = SQL.add_utc(SQL.utc_now(), task_lease_ttl_seconds(), :second)
           {"$5", [SQL.timestamp(repo, expires_at)]}
       end
 
@@ -646,7 +646,7 @@ defmodule Continuum.Runtime.ActivityWorker do
     # retry_activity_task!; this app-clock timestamp is observability metadata.
     retry_at =
       DateTime.utc_now()
-      |> DateTime.add(backoff_ms, :millisecond)
+      |> SQL.add_utc(backoff_ms, :millisecond)
       |> DateTime.truncate(:microsecond)
 
     :ok =

@@ -14,6 +14,10 @@ The schedule stores its workflow version, input, namespace, attributes, and a
 preallocated run ID. The schedule runner claims due rows in bounded pages.
 Retries after a node or process crash converge on that same run ID, so one
 scheduled occurrence cannot create multiple workflow runs.
+Each claim increments the attempt number. The runner must still own that
+attempt when it commits the run, its initial lease and the schedule's
+`started` state together. If another runner reclaims the occurrence, a
+delayed attempt cannot create a run or change the newer attempt's outcome.
 UTC timestamps may use whole seconds, milliseconds or microseconds. Continuum
 pads missing fractional digits when writing the schedule.
 

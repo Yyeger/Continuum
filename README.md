@@ -246,6 +246,12 @@ mix ecto.migrate
 mix continuum.doctor --repo MyApp.Repo
 ```
 
+Doctor checks the default repo, durable journal, schema, lease counter and
+pinned workflow versions. For a named runtime use
+`mix continuum.doctor --named --repo MyApp.BillingRepo` to check its database
+and versions separately from the default instance configuration. Both the
+installer and the upgrade generator follow Ecto's repository directory.
+
 From this checkout, try `mix deps.get` and `mix run examples/sqlite_quickstart.exs`
 to complete a durable review using a local file. No database server is needed.
 

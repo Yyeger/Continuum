@@ -16,7 +16,7 @@ defmodule Continuum.Observer do
 
   import Ecto.Query
 
-  alias Continuum.Runtime.Instance
+  alias Continuum.Runtime.{Instance, NamespacePrecondition}
   alias Continuum.Schema.{ActivityTask, Event, Run}
 
   @runs_topic "continuum:runs"
@@ -109,14 +109,19 @@ defmodule Continuum.Observer do
   and 1 MiB respectively. Oversized data is refused before transferring it
   from PostgreSQL. A heap limit also bounds decoded data in the worker.
 
-  Accepts the instance, snapshot, against-module, and redactor options from
-  `Continuum.Replay.of_run/2`. This helper provides no independent authorization;
-  call it behind the same host authorization as the run detail view.
+  Accepts the instance, namespace, snapshot, against-module and redactor
+  options from `Continuum.Replay.of_run/2`. The instance determines the repo.
+  A conflicting `:repo` returns `{:error, :instance_repo_mismatch}`.
+  Call this helper behind the same host authorization as the run detail view.
   """
   @spec replay_report(binary(), keyword()) :: {:ok, map()} | {:error, term()}
   def replay_report(run_id, opts \\ []) do
-    with :ok <- authorize_run(run_id, opts) do
-      Continuum.Observer.ReplayReport.run(run_id, opts)
+    case Continuum.Observer.ReplayReport.run(run_id, opts) do
+      {:error, {:run_not_found, _}} = error ->
+        if Keyword.has_key?(opts, :namespace), do: {:error, :not_found}, else: error
+
+      result ->
+        result
     end
   end
 
@@ -143,12 +148,18 @@ defmodule Continuum.Observer do
   """
   @spec successor_run_id(binary(), keyword()) :: binary() | nil
   def successor_run_id(run_id, opts \\ []) do
-    case repo_instance(opts) do
-      {:ok, instance} ->
-        instance.repo.one(from(r in Run, where: r.continued_from_run_id == ^run_id, select: r.id))
-
-      _ ->
-        nil
+    with {:ok, instance} <- repo_instance(opts),
+         {:ok, runs} <- NamespacePrecondition.scope(Run, opts) do
+      instance.repo.one(
+        from(r in runs,
+          join: successor in Run,
+          on: successor.continued_from_run_id == r.id and successor.namespace == r.namespace,
+          where: r.id == ^run_id,
+          select: successor.id
+        )
+      )
+    else
+      _ -> nil
     end
   end
 
@@ -164,20 +175,20 @@ defmodule Continuum.Observer do
   @spec list_events(binary(), keyword()) ::
           {:ok, Continuum.Page.t(map())} | {:error, term()}
   def list_events(run_id, opts \\ []) do
-    with :ok <- authorize_run(run_id, opts),
-         {:ok, instance} <- repo_instance(opts) do
-      limit = event_limit(opts)
-      after_seq = after_seq(opts)
+    limit = event_limit(opts)
+    cursor = after_seq(opts) || -1
 
-      query =
-        from(e in Event,
-          where: e.run_id == ^run_id,
-          order_by: [asc: e.seq, asc: e.inserted_at],
-          limit: ^(limit + 1)
-        )
+    query =
+      from(r in Run,
+        left_join: e in Event,
+        on: e.run_id == r.id and e.seq > ^cursor,
+        where: r.id == ^run_id,
+        order_by: [asc: e.seq, asc: e.inserted_at],
+        limit: ^(limit + 1),
+        select: e
+      )
 
-      query = if after_seq, do: where(query, [e], e.seq > ^after_seq), else: query
-      rows = instance.repo.all(query)
+    with {:ok, rows} <- scoped_rows(query, opts) do
       page_rows = Enum.take(rows, limit)
       entries = Enum.map(page_rows, &decode_event(&1, opts))
 
@@ -196,17 +207,19 @@ defmodule Continuum.Observer do
   """
   @spec list_activity_tasks(binary(), keyword()) :: {:ok, [map()]} | {:error, term()}
   def list_activity_tasks(run_id, opts \\ []) do
-    with :ok <- authorize_run(run_id, opts),
-         {:ok, instance} <- repo_instance(opts) do
+    query =
+      from(r in Run,
+        left_join: t in ActivityTask,
+        on: t.run_id == r.id,
+        where: r.id == ^run_id,
+        order_by: [asc: t.seq, asc: t.id],
+        limit: 100,
+        select: t
+      )
+
+    with {:ok, rows} <- scoped_rows(query, opts) do
       tasks =
-        instance.repo.all(
-          from(t in ActivityTask,
-            where: t.run_id == ^run_id,
-            order_by: [asc: t.seq, asc: t.id],
-            limit: 100
-          )
-        )
-        |> Enum.map(fn task ->
+        Enum.map(rows, fn task ->
           mfa =
             case decode_payload(task.mfa, opts) do
               %{mfa: mfa} -> mfa
@@ -253,13 +266,14 @@ defmodule Continuum.Observer do
   @spec signal_contracts(binary(), keyword()) ::
           {:ok, Continuum.SignalContract.contracts()} | {:error, term()}
   def signal_contracts(run_id, opts \\ []) do
-    with :ok <- authorize_run(run_id, opts),
-         {:ok, instance} <- repo_instance(opts) do
-      Continuum.SignalContract.contracts_for_run(
-        instance,
-        Continuum.Runtime.Journal.for_repo(instance.repo),
-        run_id
-      )
+    with {:ok, instance} <- repo_instance(opts),
+         {:ok, runs} <- NamespacePrecondition.scope(Run, opts) do
+      query = from(r in runs, where: r.id == ^run_id, select: {r.workflow, r.version_hash})
+
+      case instance.repo.one(query) do
+        nil -> {:error, :not_found}
+        {workflow, hash} -> Continuum.SignalContract.contracts_for_version(workflow, hash)
+      end
     end
   end
 
@@ -304,16 +318,17 @@ defmodule Continuum.Observer do
     end
   end
 
-  defp authorize_run(run_id, opts) do
-    if Keyword.has_key?(opts, :namespace) do
-      with {:ok, instance} <- repo_instance(opts),
-           {:ok, query} <- Continuum.Runtime.NamespacePrecondition.scope(Run, opts) do
-        if instance.repo.exists?(where(query, [r], r.id == ^run_id)),
-          do: :ok,
-          else: {:error, :not_found}
+  # A left join keeps authorized runs with no matching events/tasks distinct
+  # from a missing run. Check the namespace in that same statement, since
+  # pruning can release an ID for reuse between two queries.
+  defp scoped_rows(query, opts) do
+    with {:ok, instance} <- repo_instance(opts),
+         {:ok, query} <- NamespacePrecondition.scope(query, opts) do
+      case instance.repo.all(query) do
+        [] -> if Keyword.has_key?(opts, :namespace), do: {:error, :not_found}, else: {:ok, []}
+        [nil] -> {:ok, []}
+        rows -> {:ok, rows}
       end
-    else
-      :ok
     end
   end
 

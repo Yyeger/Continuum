@@ -46,6 +46,25 @@ defmodule Continuum.WorkflowQueryTest do
     end
   end
 
+  defmodule Payment do
+    use Continuum.Activity
+    def charge(id), do: {:ok, id}
+    def refund(id), do: {:refunded, id}
+  end
+
+  defmodule Refunds do
+    use Continuum.Workflow
+
+    def run(_) do
+      {:ok, _} = activity(Payment.charge(1), compensate: {Payment, :refund, [1]})
+      {:ok, _} = activity(Payment.charge(2), compensate: {Payment, :refund, [2]})
+      set_query(:status, :refunding)
+      compensate_all(mode: :parallel)
+      set_query(:status, :refunded)
+      :done
+    end
+  end
+
   defmodule Forever do
     use Continuum.Workflow
     def run(_), do: loop(0)
@@ -183,6 +202,34 @@ defmodule Continuum.WorkflowQueryTest do
     if repo == Continuum.Test.Repo,
       do: assert({:ok, :awaiting_review} = Continuum.query(id, :status))
 
+    assert state(repo) == before
+  end
+
+  test "parallel compensations replay without dispatch or drift, including a snapshot prefix",
+       %{opts: opts, instance: instance, journal: journal, repo: repo} do
+    {:ok, id} = Continuum.start(Refunds, nil, opts)
+    assert {:ok, %{state: :completed, result: :done}} = Continuum.Test.drive(id, opts)
+    history = journal.load(instance, id)
+
+    assert Enum.map(Enum.drop(history, 4), & &1.type) == [
+             :compensation_scheduled,
+             :compensation_scheduled,
+             :compensation_completed,
+             :compensation_completed
+           ]
+
+    hash = Refunds.__continuum_workflow__().version_hash
+    {:ok, snapshot} = Continuum.Snapshot.compact(id, hash, history)
+    assert snapshot.through_seq == 3
+    :ok = journal.take_snapshot!(instance, snapshot)
+    before = state(repo)
+    assert {:ok, :refunded} = Continuum.query(id, :status, opts)
+    assert {:ok, :refunded} = Continuum.query(id, :status, [snapshot: false] ++ opts)
+    assert state(repo) == before
+
+    repo.delete_all(from(e in Event, where: e.run_id == ^id and e.seq >= 6))
+    before = state(repo)
+    assert {:ok, :refunding} = Continuum.query(id, :status, opts)
     assert state(repo) == before
   end
 

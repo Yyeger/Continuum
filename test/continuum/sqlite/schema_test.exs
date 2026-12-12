@@ -27,7 +27,7 @@ defmodule Continuum.SQLite.SchemaTest do
     in_tmp(fn ->
       Mix.Task.rerun("continuum.gen.migration", ["--repo", "Continuum.Test.SQLiteRepo"])
 
-      [path] = Path.wildcard("priv/repo/migrations/*_create_continuum_tables.exs")
+      [path] = Path.wildcard("priv/sq_lite_repo/migrations/*_create_continuum_tables.exs")
       source = File.read!(path)
 
       assert {:ok, _ast} = Code.string_to_quoted(source)
@@ -68,7 +68,7 @@ defmodule Continuum.SQLite.SchemaTest do
         "0.10.0"
       ])
 
-      [path] = Path.wildcard("priv/repo/migrations/*_add_continuum_cron_schedules.exs")
+      [path] = Path.wildcard("priv/sq_lite_repo/migrations/*_add_continuum_cron_schedules.exs")
       [{migration, _}] = Code.compile_file(path)
       {:ok, pid} = SQLiteRepo.start_link(name: nil, database: "upgrade.db", pool_size: 1)
 

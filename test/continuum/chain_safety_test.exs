@@ -8,9 +8,10 @@ defmodule Continuum.ChainSafetyTest do
 
   import Ecto.Query
 
-  alias Continuum.{Pruner, Test}
+  alias Continuum.{ActivityOperations, Pruner, Test}
   alias Continuum.Runtime.Instance
-  alias Continuum.Schema.{Run, RunIngressKey, Signal}
+  alias Continuum.Runtime.Journal.Postgres
+  alias Continuum.Schema.{ActivityOperation, ActivityTask, Event, Run, RunIngressKey, Signal}
 
   defmodule Echo do
     use Continuum.Workflow, version: 1
@@ -32,12 +33,43 @@ defmodule Continuum.ChainSafetyTest do
   defmodule Wait do
     use Continuum.Workflow, version: 1
 
+    def run(:root), do: continue_as_new(:middle)
+    def run(:middle), do: continue_as_new(:second)
+
     def run(:first) do
       await(signal(:next))
       continue_as_new(:second)
     end
 
     def run(:second), do: await(signal(:done))
+  end
+
+  defmodule Dependency do
+    use Continuum.Activity
+
+    def run(_value) do
+      if Agent.get(__MODULE__, & &1), do: raise("unavailable")
+      :ok
+    end
+  end
+
+  defmodule RetryParent do
+    use Continuum.Workflow, version: 1
+
+    def run(:consumed) do
+      ref = start_child(Echo, :consumed, id: "child")
+      await(signal(:ready))
+      result = await_child(ref)
+      :ok = activity(Dependency.run(result))
+      {:received, result}
+    end
+
+    def run(value) do
+      ref = start_child(Echo, value, id: "child")
+      await(signal(:ready))
+      :ok = activity(Dependency.run(value))
+      {:received, await_child(ref)}
+    end
   end
 
   setup %{repo: repo} do
@@ -104,27 +136,123 @@ defmodule Continuum.ChainSafetyTest do
     assert repo.get(Run, child)
   end
 
+  test "a failed root can retry its activity and still await its continued child",
+       %{repo: repo, opts: opts} = ctx do
+    {parent, child, task, retry_opts} = failed_parent(ctx, {:next, :value})
+    assert {:ok, %{status: :planned}} = ActivityOperations.retry(task.id, retry_opts)
+    expire(repo, child)
+
+    assert {:ok, %{run_ids: []}} = Pruner.plan(repo: repo)
+    archive(repo)
+    assert repo.get(Run, child)
+
+    # A stale plan cannot defeat the same check at execution time.
+    parent_run = from(r in Run, where: r.id == ^parent)
+    repo.update_all(parent_run, set: [state: "cancelled"])
+    assert {:ok, %{run_count: 2} = stale_plan} = Pruner.plan(repo: repo)
+    repo.update_all(parent_run, set: [state: "failed"])
+    assert {:error, :plan_changed} = Pruner.execute(stale_plan, repo: repo)
+
+    Agent.update(Dependency, fn _ -> false end)
+
+    assert {:ok, %{status: :executed}} =
+             ActivityOperations.retry(task.id, [execute: true] ++ retry_opts)
+
+    assert {:ok, %{result: {:received, :value}}} = Test.drive(parent, opts)
+    assert {:ok, %{run_count: 2} = plan} = Pruner.plan(repo: repo)
+    assert {:ok, %{deleted_run_count: 2}} = Pruner.execute(plan, repo: repo)
+  end
+
+  test "expired failed parents and their children can be pruned without reopening a broken run",
+       %{repo: repo, opts: opts} = ctx do
+    {parent, child, task, retry_opts} = failed_parent(ctx, {:next, :value})
+    tail = successor(repo, child)
+    expire(repo, child)
+    expire(repo, parent)
+    archive(repo)
+    refute repo.get(Run, child)
+    assert repo.get(Run, tail)
+
+    # A surviving continuation still supplies the result through its root ID.
+    assert {:ok, %{status: :planned}} = ActivityOperations.retry(task.id, retry_opts)
+    assert {:ok, %{run_ids: [^tail]} = plan} = Pruner.plan(repo: repo)
+    assert {:ok, %{deleted_run_count: 1}} = Pruner.execute(plan, repo: repo)
+
+    assert {:error, :missing_child_history} = ActivityOperations.retry(task.id, retry_opts)
+
+    # Bypass the preview to simulate a retry racing the cleanup transaction.
+    instance = Instance.lookup(opts[:instance])
+    policy = Continuum.Activity.Policy.normalize!(retry: [max_attempts: 1])
+    events = repo.aggregate(Event, :count)
+
+    assert {:error, :missing_child_history} =
+             Postgres.retry_discarded_activity!(instance, task.id, policy, "test", "recovered")
+
+    assert repo.aggregate(Event, :count) == events
+    assert repo.aggregate(ActivityTask, :count) == 1
+    refute repo.exists?(ActivityOperation)
+    assert repo.get!(Run, parent).state == "failed"
+    assert {:ok, %{run_ids: [^parent]} = plan} = Pruner.plan(repo: repo)
+    assert {:ok, %{deleted_run_count: 1}} = Pruner.execute(plan, repo: repo)
+  end
+
+  test "a previously awaited child replays from the parent journal after pruning",
+       %{repo: repo, opts: opts} = ctx do
+    {parent, child, task, retry_opts} = failed_parent(ctx, :consumed)
+    expire(repo, child)
+    expire(repo, parent)
+    assert {:ok, %{run_ids: [^child]} = plan} = Pruner.plan(repo: repo)
+    assert {:ok, %{deleted_run_count: 1}} = Pruner.execute(plan, repo: repo)
+
+    Agent.update(Dependency, fn _ -> false end)
+    assert {:ok, %{status: :planned}} = ActivityOperations.retry(task.id, retry_opts)
+
+    assert {:ok, %{status: :executed}} =
+             ActivityOperations.retry(task.id, [execute: true] ++ retry_opts)
+
+    assert {:ok, %{result: {:received, :consumed}}} = Test.drive(parent, opts)
+  end
+
+  test "archival keeps the path from a retained root through an expired middle to a live tail",
+       %{repo: repo, opts: opts} do
+    {:ok, root} = Continuum.start(Wait, :root, opts)
+    :ok = Test.drive_until_state(root, [:completed], opts)
+    middle = successor(repo, root)
+    :ok = Test.drive_until_state(middle, [:completed], opts)
+    tail = successor(repo, middle)
+    :ok = Test.drive_until_state(tail, [:suspended], opts)
+    expire(repo, root)
+    repo.update_all(from(r in Run, where: r.id == ^root), set: [retention_until: nil])
+    archive(repo)
+
+    assert repo.get(Run, middle)
+    assert {:error, :timeout} = Continuum.await(root, 0, opts)
+    :ok = Continuum.signal(root, :done, :through_root, opts)
+    assert {:ok, %{run_id: ^tail, result: :through_root}} = Test.drive(root, opts)
+
+    # Archive the first cycle alone, then resume at the new oldest cycle.
+    expire(repo, root)
+    repo.update_all(from(r in Run, where: r.id == ^middle), set: [retention_until: nil])
+    archive(repo)
+    refute repo.get(Run, root)
+    assert repo.get(Run, middle)
+    expire(repo, root)
+    archive(repo)
+    refute repo.get(Run, middle)
+    assert {:ok, %{run_id: ^tail, result: :through_root}} = Continuum.await(root, 0, opts)
+  end
+
   test "archival keeps the delivery key through both handles and erases the payload",
        %{repo: repo, opts: opts} do
     {:ok, root} = Continuum.start(Wait, :first, opts)
     assert {:ok, :delivered} = Continuum.signal_unique(root, :next, :secret, "key", opts)
     :ok = Test.drive_until_state(root, [:completed], opts)
-    tail = repo.one!(from(r in Run, where: r.continued_from_run_id == ^root, select: r.id))
+    tail = successor(repo, root)
     :ok = Test.drive_until_state(tail, [:suspended], opts)
     assert {:ok, :duplicate} = Continuum.signal_unique(root, :next, :retry, "key", opts)
     expire(repo, root)
 
-    previous_shell = Mix.shell()
-    Mix.shell(Mix.Shell.Process)
-    on_exit(fn -> Mix.shell(previous_shell) end)
-
-    Mix.Task.rerun("continuum.archive_continued_chains", [
-      "--repo",
-      inspect(repo),
-      "--older-than",
-      "1d",
-      "--execute"
-    ])
+    archive(repo)
 
     refute repo.get(Run, root)
 
@@ -175,8 +303,43 @@ defmodule Continuum.ChainSafetyTest do
     assert {:ok, %{result: {:received, ^result}}} = Test.drive(parent, ctx.opts)
   end
 
-  defp waiting_parent(%{repo: repo, opts: opts}, input) do
-    {:ok, parent} = Continuum.start(Parent, input, opts)
+  defp successor(repo, id) do
+    repo.one!(from(r in Run, where: r.continued_from_run_id == ^id, select: r.id))
+  end
+
+  defp failed_parent(%{repo: repo, opts: opts} = ctx, value) do
+    start_supervised!(%{
+      id: Dependency,
+      start: {Agent, :start_link, [fn -> true end, [name: Dependency]]}
+    })
+
+    {parent, child} = waiting_parent(ctx, value, RetryParent)
+    :ok = Continuum.signal(parent, :ready, :go, opts)
+    assert {:error, %{state: :failed}} = Test.drive(parent, opts)
+    task = repo.one!(from(t in ActivityTask, where: t.run_id == ^parent))
+    retry_opts = [operator: "test", reason: "dependency recovered"] ++ opts
+    {parent, child, task, retry_opts}
+  end
+
+  defp archive(repo) do
+    previous_shell = Mix.shell()
+    Mix.shell(Mix.Shell.Process)
+
+    try do
+      Mix.Task.rerun("continuum.archive_continued_chains", [
+        "--repo",
+        inspect(repo),
+        "--older-than",
+        "1d",
+        "--execute"
+      ])
+    after
+      Mix.shell(previous_shell)
+    end
+  end
+
+  defp waiting_parent(%{repo: repo, opts: opts}, input, workflow \\ Parent) do
+    {:ok, parent} = Continuum.start(workflow, input, opts)
     :ok = Test.drive_until_state(parent, [:suspended], opts)
 
     child =
@@ -195,7 +358,7 @@ defmodule Continuum.ChainSafetyTest do
     past = DateTime.add(DateTime.utc_now(), -10, :day)
 
     repo.update_all(
-      from(r in Run, where: r.correlation_id == ^root and r.state == "completed"),
+      from(r in Run, where: r.correlation_id == ^root and r.state in ["completed", "failed"]),
       set: [completed_at: past, retention_until: past]
     )
   end

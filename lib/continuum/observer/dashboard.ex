@@ -16,9 +16,11 @@ defmodule Continuum.Observer.Dashboard do
     "child_started" => "Child workflow"
   }
 
-  def waits(instance, runs) do
+  def waits(_instance, []), do: %{}
+
+  def waits(instance, [%{namespace: namespace} | _] = runs) do
     repo = Instance.lookup(instance).repo
-    ids = for %{state: :suspended, run_id: id} <- runs, do: id
+    ids = for %{state: :suspended, run_id: id, namespace: ^namespace} <- runs, do: id
 
     latest =
       from(e in Event,
@@ -28,7 +30,11 @@ defmodule Continuum.Observer.Dashboard do
         select: e.event_type
       )
 
-    from(r in Run, as: :run, where: r.id in ^ids, select: {r.id, subquery(latest)})
+    from(r in Run,
+      as: :run,
+      where: r.namespace == ^namespace and r.id in ^ids,
+      select: {r.id, subquery(latest)}
+    )
     |> repo.all()
     |> Map.new(fn {id, type} -> {id, Map.get(@waits, type)} end)
   end
@@ -55,12 +61,14 @@ defmodule Continuum.Observer.Dashboard do
 
   # Automatic retries are attempt records, not journal commands. Associate
   # them with their scheduling sequence without changing the event order.
-  def attempts(instance, run_id, events) do
+  def attempts(instance, %{id: run_id, namespace: namespace}, events) do
     seqs = Enum.map(events, & &1.seq)
 
     attempts =
       Instance.lookup(instance).repo.all(
         from(a in ActivityAttempt,
+          join: r in Run,
+          on: r.id == a.run_id and r.namespace == ^namespace,
           join: t in ActivityTask,
           on: t.id == a.task_id,
           where: a.run_id == ^run_id and t.run_id == ^run_id and t.seq in ^seqs,

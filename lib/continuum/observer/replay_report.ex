@@ -1,8 +1,17 @@
 defmodule Continuum.Observer.ReplayReport do
   @moduledoc false
 
+  alias Continuum.Runtime.Instance
+
   def run(run_id, opts) do
-    Continuum.Replay.Bounded.run(opts, &replay(run_id, &1))
+    instance = Instance.lookup(Keyword.get(opts, :instance, Continuum))
+
+    if opts[:repo] in [nil, instance.repo] do
+      opts = opts |> Keyword.delete(:repo) |> Keyword.put(:instance, instance)
+      Continuum.Replay.Bounded.run(opts, &replay(run_id, &1))
+    else
+      {:error, :instance_repo_mismatch}
+    end
   end
 
   defp replay(run_id, opts) do

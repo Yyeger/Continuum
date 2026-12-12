@@ -417,7 +417,7 @@ defmodule Continuum.Health do
   # or a precomputed timestamp from the host clock SQLite shares.
   defp wake_before(repo, threshold_ms) do
     if SQL.sqlite?(repo) do
-      cutoff = DateTime.add(SQL.utc_now(), -threshold_ms, :millisecond)
+      cutoff = SQL.add_utc(SQL.utc_now(), -threshold_ms, :millisecond)
       {"$1", SQL.timestamp(repo, cutoff)}
     else
       {"clock_timestamp() - ($1 * interval '1 millisecond')", threshold_ms}
@@ -1149,7 +1149,7 @@ defmodule Continuum.Health do
   end
 
   defp age_ms(%DateTime{} = now, %NaiveDateTime{} = then_at) do
-    age_ms(now, DateTime.from_naive!(then_at, "Etc/UTC"))
+    age_ms(now, DateTime.from_naive!(then_at, "Etc/UTC", Calendar.UTCOnlyTimeZoneDatabase))
   end
 
   defp partition_name(%Date{year: year, month: month}) do

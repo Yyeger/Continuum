@@ -3,7 +3,7 @@ defmodule Continuum.WorkflowQuery do
 
   alias Continuum.{DurableTerm, Replay, VersionRegistry}
   alias Continuum.Replay.{Bounded, BoundedHistory}
-  alias Continuum.Runtime.{Instance, Journal, NamespacePrecondition, SQL}
+  alias Continuum.Runtime.{Instance, Journal, NamespacePrecondition}
 
   @options ~w(instance journal namespace snapshot timeout_ms max_events max_history_bytes max_payload_bytes)a
 
@@ -65,36 +65,11 @@ defmodule Continuum.WorkflowQuery do
 
   defp load(instance, journal, id, namespace, opts) do
     if journal == Journal.for_repo(instance.repo) do
-      read_consistently(instance.repo, fn -> load_durable(instance, id, namespace, opts) end)
+      BoundedHistory.read_consistently(instance.repo, fn ->
+        load_durable(instance, id, namespace, opts)
+      end)
     else
       {:error, :invalid_journal}
-    end
-  end
-
-  # A manual retry can replace a snapshot and change the suffix, or pruning
-  # can remove a run between reads. Capture one view, then release the
-  # connection before invoking any workflow code.
-  defp read_consistently(repo, fun) do
-    cond do
-      repo.in_transaction?() ->
-        fun.()
-
-      SQL.sqlite?(repo) ->
-        {:ok, data} = repo.transaction(fun, mode: :deferred)
-        data
-
-      true ->
-        {:ok, data} =
-          repo.transaction(fn ->
-            # A sandbox checkout already owns its outer transaction.
-            if repo.config()[:pool] != Ecto.Adapters.SQL.Sandbox do
-              repo.query!("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            end
-
-            fun.()
-          end)
-
-        data
     end
   end
 

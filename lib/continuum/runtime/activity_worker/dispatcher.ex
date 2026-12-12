@@ -186,7 +186,7 @@ defmodule Continuum.Runtime.ActivityWorker.Dispatcher do
         """,
         [
           owner,
-          SQL.timestamp(repo, DateTime.add(now, ttl_seconds, :second)),
+          SQL.timestamp(repo, SQL.add_utc(now, ttl_seconds, :second)),
           Jason.encode!(Enum.map(candidates, &hd/1))
         ]
       )

@@ -99,6 +99,111 @@ defmodule Continuum.ObserverDashboardTest do
     assert html =~ "No namespaces available"
   end
 
+  test "namespace checks and child data reads share one statement even for an empty page" do
+    id = completed("retail")
+    handler = make_ref()
+    event = Repo.config()[:telemetry_prefix] ++ [:query]
+    :ok = :telemetry.attach(handler, event, &__MODULE__.observe_query/4, self())
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    assert {:ok, %{entries: []}} =
+             Continuum.Observer.list_events(id, namespace: "retail", after_seq: 99)
+
+    assert_received {:observer_query, events}
+    assert events =~ "continuum_events" and events =~ "continuum_runs" and events =~ "namespace"
+    refute_received {:observer_query, _}
+
+    assert {:ok, []} = Continuum.Observer.list_activity_tasks(id, namespace: "retail")
+    assert_received {:observer_query, tasks}
+
+    assert tasks =~ "continuum_activity_tasks" and tasks =~ "continuum_runs" and
+             tasks =~ "namespace"
+
+    refute_received {:observer_query, _}
+
+    assert {:ok, _} = Continuum.Observer.signal_contracts(id, namespace: "retail")
+    assert_received {:observer_query, contracts}
+    assert contracts =~ "version_hash" and contracts =~ "namespace"
+    refute_received {:observer_query, _}
+  end
+
+  def observe_query(_event, _measurements, %{query: query}, owner) do
+    if self() == owner, do: send(owner, {:observer_query, query})
+  end
+
+  test "replay reads the selected instance and namespace even with explicit replay options" do
+    id = completed("retail")
+
+    assert {:error, :instance_repo_mismatch} =
+             Continuum.Observer.replay_report(id,
+               namespace: "retail",
+               repo: Continuum.Test.SQLiteRepo
+             )
+
+    assert {:ok, %{detail: :hidden}} =
+             Continuum.Observer.replay_report(id,
+               namespace: "retail",
+               repo: Repo,
+               redactor: fn _ -> :hidden end
+             )
+
+    assert {:error, {:run_not_found, ^id}} =
+             Continuum.Observer.ReplayReport.run(id, namespace: "enterprise", against: Completed)
+
+    assert {:error, {:invalid_namespace, ""}} =
+             Continuum.Observer.replay_report(id, namespace: "")
+  end
+
+  test "a missing workflow version leaves the run, its timeline and replay diagnostics inspectable" do
+    {:ok, id} = Continuum.Test.start_postgres(Review, %{}, namespace: "retail")
+    wait_for(id, "signal_awaited")
+    assert_eventually(fn -> Repo.get!(Run, id).state == "suspended" end)
+
+    Repo.update_all(from(r in Run, where: r.id == ^id),
+      set: [version_hash: "unavailable-version"]
+    )
+
+    assert {:error, :unknown_version} =
+             Continuum.Observer.signal_contracts(id, namespace: "retail")
+
+    assert {:error, :not_found} = Continuum.Observer.signal_contracts(id, namespace: "enterprise")
+
+    {:ok, view, html} = live(build_conn(), "/retail/runs/#{id}")
+    assert html =~ id and html =~ "Execution timeline" and html =~ "signal_awaited"
+    assert has_element?(view, "#co-version-warning", "unavailable")
+    refute has_element?(view, "#co-signal-form")
+    render_submit(view, "signal", %{"signal" => %{"name" => "approve", "payload" => "true"}})
+    refute Repo.exists?(Signal)
+    view |> element("#co-replay-run") |> render_click()
+    assert render_async(view) =~ "unknown_version"
+    assert has_element?(view, "#co-replay-error", "unavailable-version")
+  end
+
+  test "failed activities stay visible without their workflow version and attempts stay scoped" do
+    {:ok, id} = Continuum.Test.start_postgres(FailingFlow, %{}, namespace: "retail")
+    wait_for(id, "activity_scheduled")
+    assert {:ok, 1} = Dispatcher.dispatch_once(owner: "observer", batch_size: 1)
+    assert {:error, %{state: :failed}} = Continuum.await(id, 2_000, journal: Postgres)
+    task = Repo.one!(ActivityTask)
+
+    Repo.update_all(from(r in Run, where: r.id == ^id),
+      set: [version_hash: "unavailable-version"]
+    )
+
+    {:ok, view, html} = live(build_conn(), "/retail/runs/#{id}")
+    assert html =~ task.id and html =~ "Attempt 1" and html =~ "discarded"
+    refute has_element?(view, "form[phx-submit=preview-retry]")
+    render_submit(view, "preview-retry", %{"task_id" => task.id, "reason" => "test"})
+    refute has_element?(view, "#co-retry-plan")
+
+    {:ok, run} = Continuum.Observer.get_run(id, namespace: "retail")
+    {:ok, page} = Continuum.Observer.list_events(id, namespace: "retail")
+    Repo.update_all(from(r in Run, where: r.id == ^id), set: [namespace: "enterprise"])
+    assert Continuum.Observer.Dashboard.attempts(Continuum, run, page.entries) == %{}
+    send(view.pid, {:run_state_changed, id, :failed})
+    assert render(view) =~ "Run not found"
+  end
+
   test "execution tree links children in the run namespace only" do
     parent = completed("retail")
     child = completed("retail")
@@ -324,5 +429,17 @@ defmodule Continuum.ObserverDashboardSQLiteTest do
     assert Dashboard.waits(instance, runs) == %{id => "Signal"}
     assert %{queued: [%{workflow: "Invoice"}]} = Dashboard.schedules(instance, "billing", nil)
     assert %{queued: []} = Dashboard.schedules(instance, "retail", nil)
+
+    opts = [instance: instance, namespace: "retail"]
+
+    assert {:ok, %{entries: [%{type: :signal_awaited}]}} =
+             Continuum.Observer.list_events(id, opts)
+
+    assert {:ok, []} = Continuum.Observer.list_activity_tasks(id, opts)
+    assert {:error, {:unknown_version, _}} = Continuum.Observer.replay_report(id, opts)
+    SQLiteRepo.update_all(Run, set: [namespace: "enterprise"])
+    assert Dashboard.waits(instance, runs) == %{}
+    assert {:error, :not_found} = Continuum.Observer.list_events(id, opts)
+    assert {:error, :not_found} = Continuum.Observer.replay_report(id, opts)
   end
 end

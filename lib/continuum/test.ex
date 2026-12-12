@@ -18,7 +18,7 @@ defmodule Continuum.Test do
   import Ecto.Query
   import ExUnit.Assertions
 
-  alias Continuum.Runtime.{Engine, Instance, Journal}
+  alias Continuum.Runtime.{Engine, Instance, Journal, SQL}
   alias Continuum.Schema.{Run, Timer}
 
   @type replay_result ::
@@ -429,7 +429,7 @@ defmodule Continuum.Test do
   end
 
   defp past do
-    DateTime.utc_now() |> DateTime.add(-60, :second) |> DateTime.truncate(:microsecond)
+    DateTime.utc_now() |> SQL.add_utc(-60, :second) |> DateTime.truncate(:microsecond)
   end
 
   @doc """

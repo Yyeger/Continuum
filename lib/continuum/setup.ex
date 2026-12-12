@@ -47,7 +47,7 @@ defmodule Continuum.Setup do
     end
   end
 
-  def check(repo) do
+  def check(repo, opts \\ []) do
     required =
       for schema <- @schemas, field <- schema.__schema__(:fields) do
         {schema.__schema__(:source), Atom.to_string(schema.__schema__(:field_source, field))}
@@ -61,7 +61,7 @@ defmodule Continuum.Setup do
       |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
       |> Enum.map(fn {table, fields} -> "Missing #{table} columns #{Enum.join(fields, ", ")}" end)
 
-    case runtime_issues(repo) ++ missing do
+    case runtime_issues(repo, opts) ++ missing ++ lease_issues(repo, columns) do
       [] -> version_issues(repo)
       issues -> issues
     end
@@ -89,7 +89,35 @@ defmodule Continuum.Setup do
     repo.query!(sql).rows
   end
 
-  defp runtime_issues(repo) do
+  # Never advance a lease sequence as a side effect of a health check.
+  defp lease_issues(repo, columns) do
+    case SQL.dialect(repo) do
+      :postgres ->
+        sql = """
+        SELECT 1 FROM pg_class
+        WHERE relname = 'continuum_lease_token_seq' AND relkind = 'S'
+          AND pg_table_is_visible(oid) AND has_sequence_privilege(oid, 'USAGE,UPDATE')
+        """
+
+        if repo.query!(sql).rows == [[1]],
+          do: [],
+          else: ["Missing or inaccessible PostgreSQL sequence continuum_lease_token_seq"]
+
+      :sqlite ->
+        sql = """
+        SELECT 1 FROM continuum_sequences
+        WHERE name = 'lease_token' AND typeof(value) = 'integer'
+          AND value BETWEEN 0 AND 9223372036854775806
+        """
+
+        if {"continuum_sequences", "name"} in columns and
+             {"continuum_sequences", "value"} in columns and repo.query!(sql).rows == [[1]],
+           do: [],
+           else: ["Missing or invalid SQLite lease_token counter in continuum_sequences"]
+    end
+  end
+
+  defp runtime_issues(repo, options) do
     config = Application.get_all_env(:continuum)
 
     opts =
@@ -98,10 +126,18 @@ defmodule Continuum.Setup do
     Continuum.Config.validate_instance!(opts)
     expected = Journal.for_repo(repo)
 
-    if config[:repo] == repo and Journal.default() != expected do
-      ["Set config :continuum, journal: #{inspect(expected)} for #{inspect(repo)}"]
-    else
-      []
+    cond do
+      options[:named] ->
+        []
+
+      config[:repo] != repo or Journal.default() != expected ->
+        [
+          "Set config :continuum, repo: #{inspect(repo)}, journal: #{inspect(expected)} " <>
+            "or use --named to check a named runtime's database"
+        ]
+
+      true ->
+        []
     end
   rescue
     error in ArgumentError -> [Exception.message(error)]

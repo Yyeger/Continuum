@@ -329,7 +329,7 @@ defmodule Continuum.Runtime.TimerWheel do
   defp timers_due_within(instance, window_ms) do
     window_end =
       DateTime.utc_now()
-      |> DateTime.add(window_ms, :millisecond)
+      |> SQL.add_utc(window_ms, :millisecond)
       |> DateTime.truncate(:microsecond)
 
     instance.repo.all(
@@ -343,7 +343,7 @@ defmodule Continuum.Runtime.TimerWheel do
   defp run_timers_due_within(instance, run_id, window_ms) do
     window_end =
       DateTime.utc_now()
-      |> DateTime.add(window_ms, :millisecond)
+      |> SQL.add_utc(window_ms, :millisecond)
       |> DateTime.truncate(:microsecond)
 
     instance.repo.all(
@@ -514,7 +514,7 @@ defmodule Continuum.Runtime.TimerWheel do
 
   defp date_time_to_ms(%NaiveDateTime{} = naive) do
     naive
-    |> DateTime.from_naive!("Etc/UTC")
+    |> DateTime.from_naive!("Etc/UTC", Calendar.UTCOnlyTimeZoneDatabase)
     |> date_time_to_ms()
   end
 end

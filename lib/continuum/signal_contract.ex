@@ -83,15 +83,22 @@ defmodule Continuum.SignalContract do
           {:error, :not_found}
 
         %{workflow: workflow, version_hash: version_hash} ->
-          with {:ok, %{entrypoint: entrypoint}} <-
-                 Continuum.VersionRegistry.resolve(workflow, version_hash) do
-            {:ok, Map.get(entrypoint.__continuum_workflow__(), :signals)}
-          end
+          contracts_for_version(workflow, version_hash)
       end
     else
       # Legacy custom journals do not expose enough version metadata for
       # contract lookup. Preserve their pre-contract open delivery behavior.
       {:ok, nil}
+    end
+  end
+
+  @doc false
+  @spec contracts_for_version(module() | binary(), binary()) ::
+          {:ok, contracts()} | {:error, term()}
+  def contracts_for_version(workflow, version_hash) do
+    with {:ok, %{entrypoint: entrypoint}} <-
+           Continuum.VersionRegistry.resolve(workflow, version_hash) do
+      {:ok, Map.get(entrypoint.__continuum_workflow__(), :signals)}
     end
   end
 

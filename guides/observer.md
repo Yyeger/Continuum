@@ -76,6 +76,16 @@ event in recording order, up to 500 attempt records per event page. The activity
 panel shows the first 100 tasks and their latest heartbeat. Hover over a
 timestamp for full precision.
 
+If the recorded workflow version is unavailable, the detail page still
+shows the timeline and diagnostics. Restore that version before sending
+signals or retrying activities from Observer. You can still cancel an
+active run if you have write access.
+
+Observer applies the namespace scope when loading history. Replay reads
+the run and its events in one database snapshot. Passing a different
+`:repo` to `Continuum.Observer.replay_report/2` returns
+`{:error, :instance_repo_mismatch}`.
+
 The runs and detail views subscribe to the per-instance `continuum:runs`
 topic and reload scoped data on state changes. They do not subscribe to
 per-run result payloads.

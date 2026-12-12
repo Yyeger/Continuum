@@ -57,8 +57,8 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
              {:ok, until_at} <- parse_utc(last) do
           Schedules.backfill(
             id,
-            DateTime.from_naive!(from_at, "Etc/UTC"),
-            DateTime.from_naive!(until_at, "Etc/UTC"),
+            DateTime.from_naive!(from_at, "Etc/UTC", Calendar.UTCOnlyTimeZoneDatabase),
+            DateTime.from_naive!(until_at, "Etc/UTC", Calendar.UTCOnlyTimeZoneDatabase),
             options(socket)
           )
         else

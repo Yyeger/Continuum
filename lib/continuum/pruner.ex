@@ -83,11 +83,44 @@ defmodule Continuum.Pruner do
     end
   end
 
+  # A failed root can resume at a manually retried activity before it ever
+  # records its child's result. Match the replay-tail checks in
+  # ActivityOperations.retry/2, including dead letters and later retries.
+  # After its own deadline it must release the children before it can be
+  # pruned. A retry then checks for missing results under the parent lock.
+  @doc false
+  def protected_parents_sql(now_sql) do
+    """
+    SELECT p.id
+    FROM continuum_runs p
+    WHERE p.state NOT IN ('completed', 'failed', 'cancelled')
+       OR (p.state = 'failed' AND p.parent_run_id IS NULL
+         AND (p.retention_until IS NULL OR p.retention_until >= #{now_sql})
+         AND EXISTS (
+         SELECT 1
+         FROM continuum_activity_tasks t
+         JOIN continuum_events failure
+           ON failure.run_id = t.run_id AND failure.seq = t.seq + 1
+         WHERE t.run_id = p.id AND t.state IN ('discarded', 'dead_lettered')
+           AND failure.event_type = 'activity_failed'
+           AND NOT EXISTS (
+             SELECT 1 FROM continuum_events e
+             WHERE e.run_id = t.run_id
+               AND (e.seq > failure.seq OR (e.seq = t.seq AND e.event_type = 'activity_batch_scheduled'))
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM continuum_activity_tasks next_task
+             WHERE next_task.parent_task_id = t.id
+           )
+       ))
+    """
+  end
+
   # `min` over 0/1 comparisons is `bool_and`: both ignore NULL inputs. Chain
   # members are ordered in Elixir rather than with an ordered aggregate.
   defp candidate_chains_sqlite(repo, batch_size, older_than_days) do
     now = SQL.utc_now()
-    cutoff = DateTime.add(now, -older_than_days * 86_400, :second)
+    cutoff = SQL.add_utc(now, -older_than_days * 86_400, :second)
 
     %{rows: rows} =
       repo.query!(
@@ -100,18 +133,18 @@ defmodule Continuum.Pruner do
             min(r.completed_at) AS oldest_completed_at,
             max(r.completed_at) AS newest_completed_at,
             min(r.state IN ('completed', 'failed', 'cancelled')) AS terminal,
-            min(parent.id IS NULL OR parent.state IN ('completed', 'failed', 'cancelled')) AS parents_terminal,
+            min(parent.id IS NULL) AS parents_safe,
             min(r.completed_at IS NOT NULL) AS completed,
             min(r.retention_until IS NOT NULL AND r.retention_until < ?1) AS expired,
             min(r.completed_at < ?2) AS older_than_cutoff
           FROM continuum_runs r
-          LEFT JOIN continuum_runs parent ON parent.id = r.parent_run_id
+          LEFT JOIN (#{protected_parents_sql("?1")}) parent ON parent.id = r.parent_run_id
           GROUP BY COALESCE(r.correlation_id, r.id)
         )
         SELECT cs.logical_id, cs.members, cs.oldest_completed_at, cs.newest_completed_at
         FROM chain_stats cs
         WHERE cs.terminal
-          AND cs.parents_terminal
+          AND cs.parents_safe
           AND cs.completed
           AND cs.expired
           AND cs.older_than_cutoff
@@ -156,20 +189,20 @@ defmodule Continuum.Pruner do
             min(r.completed_at) AS oldest_completed_at,
             max(r.completed_at) AS newest_completed_at,
             bool_and(r.state = ANY($1)) AS terminal,
-            bool_and(parent.id IS NULL OR parent.state = ANY($1)) AS parents_terminal,
+            bool_and(parent.id IS NULL) AS parents_safe,
             bool_and(r.completed_at IS NOT NULL) AS completed,
             bool_and(r.retention_until IS NOT NULL AND r.retention_until < now()) AS expired,
             bool_and(
               r.completed_at < (now() - ($2::int * interval '1 day'))
             ) AS older_than_cutoff
           FROM continuum_runs r
-          LEFT JOIN continuum_runs parent ON parent.id = r.parent_run_id
+          LEFT JOIN (#{protected_parents_sql("now()")}) parent ON parent.id = r.parent_run_id
           GROUP BY COALESCE(r.correlation_id, r.id)
         )
         SELECT cs.logical_id::text, cs.run_ids, cs.oldest_completed_at, cs.newest_completed_at
         FROM chain_stats cs
         WHERE cs.terminal
-          AND cs.parents_terminal
+          AND cs.parents_safe
           AND cs.completed
           AND cs.expired
           AND cs.older_than_cutoff
@@ -233,17 +266,31 @@ defmodule Continuum.Pruner do
     })
   end
 
-  # A failed parent can be retried after planning. Lock it first, in the
-  # same order as cancellation, and keep it terminal through deletion.
-  defp lock_parents!(repo, run_ids) do
+  # Lock parents first in the same order as cancellation, then recheck in
+  # a fresh statement so we also see any retry that committed while waiting.
+  @doc false
+  def lock_parents!(repo, run_ids) do
     parent_ids = from(r in Run, where: r.id in ^run_ids, select: r.parent_run_id)
 
-    states =
-      from(p in Run, where: p.id in subquery(parent_ids), order_by: p.id, select: p.state)
+    ids =
+      from(p in Run, where: p.id in subquery(parent_ids), order_by: p.id, select: p.id)
       |> SQL.for_update(repo)
       |> repo.all()
 
-    if Enum.any?(states, &(&1 not in @terminal_states)), do: repo.rollback(:plan_changed)
+    if ids != [] do
+      {filter, now_sql, params} =
+        case SQL.dialect(repo) do
+          :postgres ->
+            {"id = ANY($1::uuid[])", "now()", [Enum.map(ids, &Ecto.UUID.dump!/1)]}
+
+          :sqlite ->
+            {"id IN (SELECT value FROM json_each($1))", "$2",
+             [Jason.encode!(ids), SQL.timestamp(repo, SQL.utc_now())]}
+        end
+
+      sql = "SELECT 1 FROM (#{protected_parents_sql(now_sql)}) parents WHERE #{filter} LIMIT 1"
+      if SQL.query!(repo, sql, params).rows != [], do: repo.rollback(:plan_changed)
+    end
   end
 
   defp still_prunable?({_id, state, %DateTime{} = retention_until})

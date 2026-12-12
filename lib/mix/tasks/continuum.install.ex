@@ -15,7 +15,7 @@ defmodule Mix.Tasks.Continuum.Install do
   @impl true
   def run(args) do
     repo = Continuum.Setup.repo!(args)
-    priv = Keyword.get(repo.config(), :priv, "priv/repo")
+    priv = Mix.EctoSQL.source_repo_priv(repo)
     files = Path.wildcard(Path.join([priv, "migrations", "*.exs"]))
 
     if Enum.any?(files, &String.contains?(File.read!(&1), "continuum_runs")) do

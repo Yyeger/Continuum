@@ -11,6 +11,14 @@ defmodule Continuum.SQLite.RuntimeTest do
   alias Continuum.Schema.{ActivityTask, Event, Run}
   alias Continuum.Test.ImpureProbe
 
+  defmodule UnavailableTimeZones do
+    @behaviour Calendar.TimeZoneDatabase
+    @impl true
+    def time_zone_period_from_utc_iso_days(_, _), do: raise("timezone provider offline")
+    @impl true
+    def time_zone_periods_from_wall_datetime(_, _), do: exit(:noproc)
+  end
+
   @attempts __MODULE__.Attempts
 
   @doc false
@@ -164,6 +172,28 @@ defmodule Continuum.SQLite.RuntimeTest do
     # Retries reuse their task row; the batch adds one row per member.
     assert SQLiteRepo.aggregate(from(t in ActivityTask, where: t.run_id == ^run_id), :count) ==
              3
+  end
+
+  test "UTC leases, activities and timers work while the timezone provider is down", %{name: name} do
+    previous = Calendar.get_time_zone_database()
+    on_exit(fn -> Calendar.put_time_zone_database(previous) end)
+    Calendar.put_time_zone_database(UnavailableTimeZones)
+
+    wheel = Process.whereis(Instance.lookup(name).timer_wheel)
+    send(wheel, :refresh)
+    assert :sys.get_state(wheel).instance.name == name
+    probe = ImpureProbe.register()
+    {:ok, id} = Continuum.start(ActivityFlow, %{probe: probe, value: 5}, instance: name)
+    {:ok, timer} = Continuum.start(TimerFlow, %{}, instance: name)
+    {:ok, waiting} = Continuum.start(SignalFlow, %{timeout: 200}, instance: name)
+
+    for {run, result} <- [{id, 32}, {timer, :woke}, {waiting, :timed_out}] do
+      assert {:ok, %{state: :completed, result: {:ok, ^result}}} =
+               Continuum.await(run, 5_000, instance: name)
+    end
+
+    assert count(probe, :flaky) == 2
+    assert Process.alive?(wheel)
   end
 
   test "a timer fires from the after-commit wheel notification", %{name: name} do
