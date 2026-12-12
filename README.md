@@ -23,19 +23,21 @@ end
 ```
 
 At that middle line, the charge result is already committed to the journal.
-The process is gone; the *run* is not. A new VM picks the run up, executes
-`run/1` again from the top, replays the charge out of the journal instead of
-calling the payment gateway a second time, and carries on into `ship`.
+A new VM picks up the run, executes `run/1` again from the top, reads the
+recorded charge and carries on into `ship` without calling the gateway again.
 
 An activity interrupted before its result is committed may run again, including
 after an external payment succeeded. Pass an idempotency key to external systems
-that support one; see the [idempotency guide](guides/idempotency.md).
+that support one. See the [idempotency guide](guides/idempotency.md).
 
 Continuum is a durable execution engine — Temporal's programming model, but
 OTP-native and Postgres-backed. No separate cluster service, no paid SaaS
 dependency, no polyglot SDK. It lives in your application's supervision tree
 and uses the database you already run — including SQLite, for applications
 that run on a single node.
+
+**Upgrading to v0.11.0?** Existing PostgreSQL and SQLite installations need
+[schema migrations](#database-upgrade) before the new runtime starts.
 
 ## See it happen
 
@@ -148,36 +150,39 @@ replacement. Every cursor position also carries a structured identity
 run that is mid-flight raises a loud `Continuum.ReplayDriftError` instead of
 silently taking a different branch than the one that was journaled.
 
-Postgres is the only moving part — journal, lease store, timer wheel, and signal
-bus. Every write is a compare-and-set on a fencing token, so a node you thought
-was dead cannot come back and write into the history of a run somebody else has
-already taken over.
+PostgreSQL stores the journal, leases, timers and signals. Each engine writes
+under its current lease token. Once another node takes over, the old engine's
+writes fail. Single-node deployments can use SQLite with the same lease checks.
 
 ## What you get
 
-Continuum is to durable execution what Phoenix is to web and Oban is to job
-queues: the obvious answer to *"how do I run a multi-step business process that
-survives a crash?"* for Elixir-first teams.
-
 - **Straight-line code.** Express orchestration as ordinary Elixir control
-  flow — `case`, `with`, comprehensions. Effects go through `activity/2`,
-  `await signal`, and `timer`; everything else is pure.
+  flow with `case`, `with` and comprehensions. Use `activity/2` for external
+  work and `await signal` or `timer` to wait for events or deadlines.
 - **Deterministic replay.** A run re-executes from the top on every wake.
-  Structured cursor identity means any divergence between replay and the
-  original execution surfaces as a loud `Continuum.ReplayDriftError`, never
-  silent corruption.
-- **One dependency.** Postgres is the only thing you need to operate — it is
-  the journal, the lease store, the timer wheel, and the signal bus
-  (`LISTEN`/`NOTIFY`). A single-node application can use SQLite in its place;
-  see the [SQLite guide](guides/sqlite.md).
-- **It's just OTP.** Continuum is a supervision tree you add to your own app.
-  Crash recovery, leasing, and back-pressure are built on processes, not an
-  external coordinator.
+  If an effect no longer matches the recorded operation at that point,
+  Continuum raises `Continuum.ReplayDriftError`.
+- **Your existing infrastructure.** Continuum runs in your application's
+  OTP supervision tree and uses PostgreSQL or, on a single node,
+  [SQLite](guides/sqlite.md).
 
 **Deliberately out of scope:** polyglot SDKs, cross-language activities, a
 separate cluster service, and Kubernetes operators.
 
 ## Quickstart
+
+For a runnable example from this checkout, try a review workflow with a
+local SQLite file. It starts an order, reads its status, sends an approval
+signal and checks the result.
+
+```bash
+mix deps.get
+mix run examples/sqlite_quickstart.exs
+```
+
+In your own app, put external work in activities. This example assumes
+your app provides `Validation`, `Payments` and `Fulfillment`. The workflow
+exposes its review decision as a [named query](guides/search-and-query.md#named-workflow-queries).
 
 ```elixir
 defmodule MyApp.OrderFlow do
@@ -191,27 +196,37 @@ defmodule MyApp.OrderFlow do
         retry: [max_attempts: 5, backoff: :exponential],
         compensate: {Payments, :refund, [id]}
 
-    case await signal(:fraud_review, timeout: hours(24)) do
+    set_query(:review, :pending)
+    decision = await(signal(:fraud_review, timeout: hours(24)))
+    set_query(:review, decision)
+
+    case decision do
       :approved -> activity Fulfillment.ship(id)
       :rejected ->
         compensate(charge)
         {:error, :fraud_rejected}
 
-      :timeout  -> activity Fulfillment.ship(id)
+      :timeout -> activity Fulfillment.ship(id)
     end
   end
 end
 ```
 
 ```elixir
-{:ok, run_id} = Continuum.start(MyApp.OrderFlow, %{order_id: "o1", items: [...]})
+order = %{order_id: "o1", items: [%{sku: "A1", qty: 1}]}
+{:ok, run_id} = Continuum.start(MyApp.OrderFlow, order)
 
 # from anywhere — durable mailbox, survives restarts
 :ok = Continuum.signal(run_id, :fraud_review, :approved)
 
-# blocks via PubSub with poll fallback
+# In a test or synchronous script, wait for the result.
 {:ok, %{state: :completed, result: result}} = Continuum.await(run_id, 30_000)
+{:ok, :approved} = Continuum.query(run_id, :review)
 ```
+
+Before the first `set_query/2`, the query returns `{:error, :query_not_found}`.
+After you send a signal, the answer changes when the workflow consumes it
+and calls `set_query/2` again.
 
 ## Installation
 
@@ -237,29 +252,28 @@ Point Continuum at your repo:
 config :continuum, repo: MyApp.Repo, journal: Continuum.Runtime.Journal.Postgres
 ```
 
-Generate the initial migration and check the installation. The installer
-prints the settings for your adapter and leaves existing migrations in place.
+**Running on one node?** You can add `{:ecto_sqlite3, "~> 0.25"}`, use an
+`Ecto.Adapters.SQLite3` repo and set `journal: Continuum.Runtime.Journal.SQLite`.
+See the [SQLite guide](guides/sqlite.md) for recommended settings.
+
+For a **fresh installation** on either database, generate the initial
+migration and verify the setup. The installer prints the settings for your
+adapter and preserves existing migrations. If you already have Continuum
+tables, follow the [upgrade steps](#database-upgrade).
 
 ```bash
+mix deps.get
 mix continuum.install --repo MyApp.Repo
-mix ecto.migrate
+mix ecto.create -r MyApp.Repo  # Only if the database doesn't exist
+mix ecto.migrate -r MyApp.Repo
 mix continuum.doctor --repo MyApp.Repo
 ```
 
-Doctor checks the default repo, durable journal, schema, lease counter and
-pinned workflow versions. For a named runtime use
+Doctor checks the default repo, durable journal, schema, lease counter,
+activity executor dependencies and pinned workflow versions. For a named runtime use
 `mix continuum.doctor --named --repo MyApp.BillingRepo` to check its database
 and versions separately from the default instance configuration. Both the
 installer and the upgrade generator follow Ecto's repository directory.
-
-From this checkout, try `mix deps.get` and `mix run examples/sqlite_quickstart.exs`
-to complete a durable review using a local file. No database server is needed.
-
-**Running on one node?** Add `{:ecto_sqlite3, "~> 0.25"}`, point Continuum at
-an `Ecto.Adapters.SQLite3` repo with
-`journal: Continuum.Runtime.Journal.SQLite`, and the same generator writes the
-SQLite schema. The [SQLite guide](guides/sqlite.md) covers the recommended
-repo settings and what is PostgreSQL-only.
 
 Add Continuum's runtime children to your supervision tree, **after** your repo:
 
@@ -277,19 +291,44 @@ def start(_type, _args) do
 end
 ```
 
+## Database upgrade
+
+**Stop workers and writers before migrating to v0.11.0.** If the database
+is on v0.9.x or v0.10.0, use the v0.11.0 generator to apply both migrations
+in order on PostgreSQL or SQLite. Replace `0.9.3` with the version you're
+upgrading from in the **first** command only. Use your repo throughout.
+The second step always takes `--from 0.11.0` because it starts from the
+schema produced by the calendar migration.
+
+```bash
+# Add calendar schedules while preserving existing interval cursors.
+mix continuum.gen.migration --from 0.9.3 --repo MyApp.Repo
+mix ecto.migrate -r MyApp.Repo
+
+# Add run and activity result identities and repair child ownership.
+mix continuum.gen.migration --from 0.11.0 --repo MyApp.Repo
+mix ecto.migrate -r MyApp.Repo
+mix continuum.doctor --repo MyApp.Repo
+```
+
+If you already applied the calendar migration, start with the second step.
+Fresh installations include both changes. Upgrade all runners before
+enabling cron. See the [upgrade guide](guides/schedules.md#upgrade-an-existing-installation)
+for older databases, partially applied upgrades and rollback instructions.
+
 ## Features
 
-### Determinism by construction
+### Deterministic replay
 
-- Workflow code is pure-by-construction and re-executed top-to-bottom on every
-  wake; only effects produce side-visible work.
-- A **compile-time AST scanner** rejects non-deterministic calls
+- Keep the code between workflow effects deterministic. A **compile-time
+  AST scanner** rejects known non-deterministic calls
   (`DateTime.utc_now`, `:rand.*`, `:ets.*`, `Process.send`, `Kernel.apply`, …)
   with remediation hints. Helper modules opt in via `use Continuum.Pure` or a
   `config :continuum, trusted_modules: [...]` allowlist.
-- Deterministic primitives — `Continuum.now/0`, `today/0`, `uuid4/0`,
-  `random/0`, and the `side_effect/1` escape hatch — capture stable cursor
-  identity at compile time.
+- Use `Continuum.now/0`, `Continuum.today/0`, `Continuum.uuid4/0` and
+  `Continuum.random/0` for values that replay reads from the journal.
+  See the [determinism rules](guides/determinism-rules.md) for when to
+  use `Continuum.side_effect/1`.
 
 ### Durable execution
 
@@ -303,14 +342,19 @@ end
   optional `Continuum.Oban` executor for teams that already operate Oban.
   Continuum keeps retry/timeout policy, idempotency, and fencing-token commits
   in its own durable task table either way.
-- **Durable timers and signals** over `pg_notify`/`LISTEN`.
-  `await signal(name, timeout: ms)` resolves the signal/timeout race
-  deterministically.
+- **Activity progress.** With `context: true`, use
+  `Continuum.Activity.Context.heartbeat/2` to record progress. Set
+  `heartbeat_timeout` below the attempt timeout to retry stalled work
+  according to the activity's retry policy.
+- **Durable timers and signals.** PostgreSQL uses `LISTEN` and `NOTIFY`
+  for wakeups. SQLite wakes local engines after commit. Both journals
+  record which side won a signal/timeout race.
 - **Crash survival.** Kill the engine pid mid-flight; the dispatcher re-leases
   the run and replay completes from the journaled history. Boot-time recovery
   rescues orphaned runs, tasks, and timers without stealing live remote leases.
-- **Cross-run idempotency** keyed on `(activity_module, idempotency_key)`, so
-  activities are exactly-once-ish across runs.
+- **Cross-run idempotency.** A later task with the same activity module
+  and idempotency key reuses the committed result. Pass the same key to
+  the external service to cover a crash before that commit.
 
 ### Workflow composition
 
@@ -319,8 +363,11 @@ end
   deterministic LIFO (or parallel) order.
 - **Parent/child workflows** — `await child Mod.run(input)`, `start_child/3`,
   and `await_child/1` for durable fan-out/fan-in.
-- **`continue_as_new/1`** — complete the current run and start a successor with
-  fresh history for long-running loops.
+- **`continue_as_new/1`** starts a successor with fresh history. Pass a
+  `ChildRef` in the new input to await a child that already finished.
+  [Manual retries](guides/retention-pruning.md) check inherited references
+  before repeating an activity and return `:missing_child_history` if a
+  required result is gone.
 - **Workflow versioning** — journaled `Continuum.patched?/1` markers for safe
   in-place edits, and content-addressed `(workflow, version_hash)` dispatch that
   leaves a run suspended when code is missing rather than replaying through
@@ -334,8 +381,10 @@ end
 - **Recover missed occurrences.** `Continuum.Schedules.backfill/4` previews up to
   100 historical slots and queues missing occurrences with `execute: true`.
   Retrying preserves existing run IDs and the next scheduled occurrence.
-- **Run at local calendar times.** To invoice at 09:00 on the first day of
-  each month in Rome, configure an IANA timezone database in the host and use
+
+Use `Continuum.schedule_cron/4` to invoice at 09:00 on the first day of each
+month in Rome. Configure an IANA timezone database in the host for non-UTC
+schedules.
 
 ```elixir
 Continuum.schedule_cron(MyApp.Invoice, %{account: "A123"}, "0 9 1 * *",
@@ -343,12 +392,9 @@ Continuum.schedule_cron(MyApp.Invoice, %{account: "A123"}, "0 9 1 * *",
 ```
 
 Nonexistent local minutes are skipped. Repeated minutes run once at the
-earlier instant. UTC intervals keep their original cadence.
-
-**Upgrading from v0.11.0 requires a migration on PostgreSQL and SQLite.**
-Apply the [schema upgrade](guides/schedules.md#upgrade-an-existing-installation)
-before starting the new runtime. Earlier installations also need the
-calendar migration.
+earlier instant. UTC intervals keep their original cadence. The runner
+rechecks ownership before starting a workflow so a stale runner cannot
+dispatch a cancelled occurrence. See the [scheduling guide](guides/schedules.md).
 
 ### Operations & observability
 
@@ -359,19 +405,25 @@ calendar migration.
   telemetry into `run_attempt`/`activity_attempt` spans, linked back through a
   persisted W3C `traceparent`.
 - **24+ documented telemetry events** under the `[:continuum, …]` prefix.
-- **Operator tooling** — monthly-partitioned events, opt-in history snapshots,
-  the read-only `mix continuum.audit`, and dry-run-by-default cleanup tasks.
+- **Operator tooling.** Inspect the database with `mix continuum.audit`
+  and preview [history cleanup](guides/retention-pruning.md) with
+  `mix continuum.runs.prune`. On PostgreSQL, manual retries, pruning and
+  chain archival require `READ COMMITTED` isolation.
 
 ### Multi-tenancy & clustering
 
 - **Named multi-instance runtimes** via `Continuum.children(name:, repo:)`, each
   bound to its own Ecto repo.
-- **Namespaces** — a soft tenant boundary for list/query; single-run operations
-  stay keyed by global `run_id`.
+- **Namespaces.** The host authorizes access. Pass `namespace: "tenant-a"`
+  when reading, signalling, cancelling or awaiting a run to reject mismatches
+  with `{:error, :not_found}`. Without it, run IDs are global within an instance.
 - **Search attributes and structured queries** — `attributes:` /
   `Continuum.set_attributes/3` plus `Continuum.list_runs/1,2`.
-- **[Named workflow queries](https://github.com/Yyeger/Continuum/blob/v0.11.0/guides/search-and-query.md#named-workflow-queries)** — expose business state with `set_query/2` and read it with
-  `Continuum.query(run_id, :order_status)` through bounded, read-only replay.
+- **[Named workflow queries](guides/search-and-query.md#named-workflow-queries).**
+  `Continuum.query(run_id, :review)` reads the last `set_query/2` value
+  through bounded, read-only replay of one run. Query a successor by its
+  own ID. A durable `Continuum.await/3` follows recorded
+  continuations and rejects a replacement that reuses the original ID.
 - **Cluster-aware wake routing** over `:pg` for cross-node wakeups. The Postgres
   lease and fencing token remain the sole authority for writes.
 
@@ -387,12 +439,12 @@ and an opt-in paranoid re-replay mode that catches divergence.
 defmodule MyApp.BatchFlow do
   use Continuum.Workflow, version: 1
 
-  def run(%{order_ids: ids}) do
-    ids
-    |> Enum.map(fn id ->
-      start_child MyApp.OrderFlow, %{order_id: id}, id: id
+  def run(%{orders: orders}) do
+    orders
+    |> Enum.map(fn %{order_id: id} = order ->
+      start_child(MyApp.OrderFlow, order, id: id)
     end)
-    |> Enum.map(&await_child/1)
+    |> Enum.map(fn ref -> await_child(ref) end)
   end
 end
 ```
@@ -464,7 +516,9 @@ for a Phoenix app exercising activity → signal/timeout → compensation,
 parent/child batches, `continue_as_new`, per-workflow snapshots, namespaces,
 the Observer, and OpenTelemetry.
 
-Upgrading? See the [migration guides](https://github.com/Yyeger/Continuum/tree/main/guides/migrations).
+For v0.11.0, follow the [schema upgrade](guides/schedules.md#upgrade-an-existing-installation).
+The [migration guides](https://github.com/Yyeger/Continuum/tree/main/guides/migrations)
+cover earlier releases.
 
 ## Status
 

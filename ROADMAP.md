@@ -146,7 +146,7 @@ use the pinned workflow version and bound replay work. They give the same
 answer with or without a snapshot and cannot schedule effects or mutate
 history. See [issue #2](https://github.com/Yyeger/Continuum/issues/2).
 
-### v0.11.0 (implemented) — Cron and timezone-aware schedules
+### v0.11.0 (implemented) — Cron schedules and workflow recovery
 
 [Calendar schedules](guides/schedules.md#calendar-schedules) support rules
 such as invoicing at 09:00 on the first day of each month in `Europe/Rome`.
@@ -154,6 +154,24 @@ Nonexistent local minutes are skipped and repeated minutes run once at the
 earlier instant. UTC occurrence IDs, committed cursors and interval cadence
 survive timezone data updates. Existing downtime and overlap policies apply.
 See [issue #1](https://github.com/Yyeger/Continuum/issues/1).
+
+- Schedule runners recheck ownership before starting work. Recovery preserves
+  existing SQLite IDs, including raw UUIDs. Durable waits, lease adoption and
+  signal validation track the original run even when its UUID is reused.
+- A parent can pass a completed child's reference to its successor. Manual
+  retry checks inherited references before repeating an activity. Pruning and
+  archival recheck parent links after acquiring locks.
+- Named queries and Observer replay reject operator mutations. Doctor checks
+  the default activity executor's dependencies.
+
+The [database upgrade](guides/schedules.md#upgrade-an-existing-installation)
+from v0.9.x or v0.10.0 requires two migrations on PostgreSQL and SQLite.
+Apply the calendar migration first, then the run and activity result identity
+migration (`--from 0.11.0`). The second migration also transfers completed
+children to verified successor runs. Fresh installations include both changes.
+
+All 1,031 checks passed on each of the six seeds in [CLAUDE.md](CLAUDE.md).
+The paranoid replay sweep and all 15 cluster tests passed separately.
 
 ### v1.0.0 — Public API stability
 
@@ -317,12 +335,12 @@ Acceptance verification:
 
 Compatibility and exclusions:
 
-- PostgreSQL behavior is unchanged; no migration is needed for existing
-  installations. SQLite installations start from the current schema.
-- Clustering, event partitions (`:partitions_unsupported_on_sqlite`), and
-  `--from` upgrade migrations remain PostgreSQL-only. Several nodes or OS
-  processes sharing one SQLite file stay correct through fencing but receive
-  no cross-process wakeups.
+- The v0.9.0 release required no PostgreSQL migration. At that time SQLite
+  supported fresh installs only. The [v0.11.0 upgrade](guides/schedules.md#upgrade-an-existing-installation)
+  supports existing SQLite databases on v0.9.x and v0.10.0.
+- Clustering and event partitions (`:partitions_unsupported_on_sqlite`) remain
+  PostgreSQL-only. SQLite supports a single node and has no cross-process
+  wakeups.
 - SQLite attribute filters reject list values; numbers compare by JSON text.
 - The Oban executor is not covered by the SQLite tests. Postgrex remains a
   dependency.
@@ -331,7 +349,7 @@ Compatibility and exclusions:
 
 - [Agent guidance](CLAUDE.md): setup, verification, and runtime invariants.
 - [Supported guides](guides/): current APIs and operational behavior.
-- [Changelog](CHANGELOG.md): released history and Unreleased changes.
+- [Changelog](CHANGELOG.md) records release history, upgrades and verification.
 - [Original architecture and roadmap](dev/architecture-history.md): historical
   rationale and obsolete API/schema sketches, clearly separated from current
   guarantees. Its old unknown-version terminal state is not current behavior.

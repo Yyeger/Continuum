@@ -33,6 +33,12 @@ A plan file, changelog entry, or general “looks good” is not authorization.
 - Activity execution belongs to its worker. Killing the worker must terminate
   its body, including bodies that trap exits.
 - Use the instance's repo and journal and preserve captured fencing tokens.
+  Bind durable waits, lease adoption and signal validation to `start_id`.
+  A pruned run's UUID can be reused within the same namespace.
+- Use `SQL.history_transaction/2` for manual retries, pruning and chain
+  archival. PostgreSQL requires `READ COMMITTED` for these operations.
+  Lock parents before children, recheck ownership after locking and include
+  inherited `ChildRef` values when validating retry history.
 - Pure helper versions are pinned transitively in generated workflow code.
   Preserve historical helper BEAMs and follow the migration guidance in
   [workflow versioning](guides/workflow-versioning.md).
@@ -60,22 +66,31 @@ and do not recreate `CONTRIBUTING.md`.
   transaction connection. Dispatch starts after commit. Preserve idempotency
   reservations on duplicate workflow starts.
 - SQLite is a single-node backend (S1–S4 in ROADMAP.md). Clustering and event
-  partitions stay PostgreSQL-only. The v0.11 calendar upgrade supports both
-  backends from v0.9.x and v0.10.0.
+  partitions stay PostgreSQL-only. Preserve stored SQLite IDs during recovery
+  and schedule dispatch, including legacy 16-byte UUIDs.
 - `activity_map/3` uses complete scheduling windows. Preserve its manifest,
   input ordering, bounded pending work, and event/snapshot parity.
 - Recurring definitions pin workflow versions, even while paused. Preserve
   occurrence uniqueness. Regular generation advances the cursor atomically.
   Backfills leave it in place, default to preview, and check the namespace
   and overlap policy before queuing missing slots. Keep UTC intervals stable
-  across calendar changes. Apply the [schema upgrade](guides/schedules.md#upgrade-an-existing-installation)
-  before running v0.11 and upgrade every runner before enabling cron.
+  across calendar changes. Recheck schedule ownership when committing a
+  start or updating an attempt.
 - Named queries replay the pinned version and stop at unrecorded effects.
   Keep answers transient and verify parity with snapshots disabled.
+  Add new operator actions to `Continuum.AstCheck` and call
+  `Context.reject_read_only!/1` at each entry point to protect replay of
+  previously compiled workflows.
 - Observer replay must remain read-only, bounded, and redacted. Host apps own
   authorization through their HTTP pipeline and LiveView `on_mount` hooks.
 
 ## Setup and verification
+
+Fresh installations include the full schema. For the [v0.11.0 upgrade](guides/schedules.md#upgrade-an-existing-installation)
+from v0.9.x or v0.10.0 on either database, stop workers and writers. Generate
+and apply the calendar migration using the installed version, then generate
+and apply the identity migration with `--from 0.11.0`. Run
+`mix continuum.doctor` before restarting. Upgrade all runners before enabling cron.
 
 Local PostgreSQL uses **localhost:5433**, as configured by `docker-compose.yml`
 and `config/test.exs`. Start it with `docker compose up -d` or
@@ -88,6 +103,7 @@ mix format --check-formatted
 mix credo --strict
 mix test
 mix test.cluster
+CONTINUUM_PARANOID=1 mix test --seed 0
 mix docs.check
 mix run examples/sqlite_quickstart.exs
 ```
