@@ -281,7 +281,9 @@ defmodule Continuum.Runtime.SQL do
   def database_error?(error) when is_struct(error, Exqlite.Error), do: true
   def database_error?(_error), do: false
 
-  defp usec(%DateTime{microsecond: {microsecond, _precision}} = datetime) do
+  @doc "Pad the fractional precision required by Ecto's utc_datetime_usec fields."
+  @spec usec(DateTime.t()) :: DateTime.t()
+  def usec(%DateTime{microsecond: {microsecond, _precision}} = datetime) do
     %{datetime | microsecond: {microsecond, 6}}
   end
 

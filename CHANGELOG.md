@@ -1,5 +1,32 @@
 # Changelog
 
+## v0.9.4 — 2026-12-12 — Reliability and developer experience
+
+- Keep expired child results until the parent is terminal. Archive consumed
+  delivery keys with the surviving chain, stripping their payloads. Validate
+  unique keys before writing. Follow recorded continuations even when a
+  workflow's ordinary result resembles a continuation.
+- Match scheduled retries to the original occurrence and report collisions.
+  Retry unreadable inputs independently. Accept whole-second and fractional
+  UTC timestamps, including transactional schedules.
+- Retry timers with a live lease promptly when a PostgreSQL row lock or a
+  difference between the host and database clocks prevents the first claim.
+- Handle scalar Observer redactions and send one completion notice per topic.
+- Include the dependency fixes from `d543046`. Refresh locked dependencies
+  when upgrading. Existing v0.9.x applications need no schema or history
+  conversion. Run `mix ecto.migrate` in the orders example to install its
+  missing migrations. CI exercises that path and repeats the smoke script.
+
+Release verification on PostgreSQL 18 and SQLite passed all 781 checks per
+seed (0, 1, 42, 100, 1000 and 99999), including offline replay and unchanged
+golden histories. The paranoid replay sweep and all nine separate cluster
+tests passed. The root and example locks and both unlocked dependency sets
+(minimum and latest compatible) passed Hex audit. The downstream consumer,
+four example unit tests, clean migrations, two consecutive smoke runs,
+formatting, compilation with warnings as errors, strict Credo, generated
+links and Hex build passed. ExDoc still warns about two hidden references
+in configuration and activity-context documentation.
+
 ## v0.9.3 — 2026-11-21 — "Transactional scheduling and interval backfills"
 
 - Add `Continuum.Multi.schedule_at/6` for one-shot workflows whose schedule

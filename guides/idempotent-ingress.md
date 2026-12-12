@@ -3,6 +3,11 @@
 External callers and brokers commonly retry requests. Continuum can bind those
 retries to one durable workflow start and one signal mailbox entry.
 
+Use nonempty UTF-8 strings of at most 255 bytes without NUL characters for
+start keys and signal delivery IDs. The unique APIs reject absent or invalid
+keys before writing. Use `Continuum.start/3` and `Continuum.signal/4` for
+unkeyed operations.
+
 ## Unique starts
 
 Use a stable key from the upstream request:
@@ -65,4 +70,4 @@ Pass the message or request ID supplied by the transport:
 
 `status` is `:delivered` or `:duplicate`. Delivery IDs are scoped to the
 logical workflow chain and signal name, so the same signal remains idempotent
-when the workflow has continued as new.
+when the workflow has continued as new, even after its predecessor is archived.

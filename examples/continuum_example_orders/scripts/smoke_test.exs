@@ -7,7 +7,7 @@ defmodule ContinuumExampleOrders.SmokeTest do
 
     instance = Continuum.Runtime.Instance.lookup(:continuum_example_orders)
 
-    suffix = System.unique_integer([:positive])
+    suffix = Ecto.UUID.generate()
     smoke_id = "smoke-#{suffix}"
 
     approved =
@@ -146,17 +146,20 @@ defmodule ContinuumExampleOrders.SmokeTest do
       query_runs!(
         workflow_opts,
         namespace: approved.namespace,
-        where: [{:eq, [:attributes, "review_status"], "approved_by_smoke"}],
+        where: [
+          {:eq, [:attributes, "smoke_id"], smoke_id},
+          {:eq, [:attributes, "review_status"], "approved_by_smoke"}
+        ],
         per_page: 10
       )
 
     assert_run_ids!("set_attributes query", reviewed.entries, [approved.run_id])
 
     %{
-      retail_total: retail.total,
-      enterprise_total: enterprise.total,
-      all_namespaces_total: all_namespaces.total,
-      reviewed_total: reviewed.total
+      retail_total: length(retail.entries),
+      enterprise_total: length(enterprise.entries),
+      all_namespaces_total: length(all_namespaces.entries),
+      reviewed_total: length(reviewed.entries)
     }
   end
 
@@ -164,7 +167,8 @@ defmodule ContinuumExampleOrders.SmokeTest do
     opts = Keyword.merge([instance: Keyword.fetch!(workflow_opts, :instance)], opts)
 
     case Continuum.list_runs(opts) do
-      {:ok, page} -> page
+      {:ok, %{next_cursor: nil} = page} -> page
+      {:ok, _page} -> raise "unexpected additional page for this smoke run"
       {:error, reason} -> raise "query failed: #{inspect(reason)}"
     end
   end

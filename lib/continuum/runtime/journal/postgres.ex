@@ -723,10 +723,9 @@ defmodule Continuum.Runtime.Journal.Postgres do
         :pending
 
       {"completed", result, _error} ->
-        case decode_term(result) do
-          {:continued, _next_run_id} -> :pending
-          decoded -> {:completed, decoded}
-        end
+        # The parent lock prevents another continuation while the child
+        # is inspected. At the tip, even {:continued, id} is user data.
+        {:completed, decode_term(result)}
 
       {"cancelled", _result, _error} ->
         {:cancelled}
@@ -1925,10 +1924,10 @@ defmodule Continuum.Runtime.Journal.Postgres do
           archived_tip -> lock_signal_delivery_tip(archived_tip)
         end
 
-      %Run{state: "completed", result: result} = run ->
-        case decode_term(result) do
-          {:continued, next_run_id} -> lock_signal_delivery_tip(next_run_id)
-          _other -> run
+      %Run{state: "completed"} = run ->
+        case follow_continued_chain(run_id) do
+          ^run_id -> run
+          successor -> lock_signal_delivery_tip(successor)
         end
 
       %Run{} = run ->

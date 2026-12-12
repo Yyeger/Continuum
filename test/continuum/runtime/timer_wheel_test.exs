@@ -288,6 +288,28 @@ defmodule Continuum.Runtime.TimerWheelTest do
     assert Repo.one!(Timer).fired == false
   end
 
+  test "a live timer missed on the first tick retries before the cache refresh" do
+    pid = ensure_timer_wheel!()
+    {:ok, id} = Continuum.Runtime.Engine.start_run(TimerFlow, %{ms: 60_000}, journal: Postgres)
+    assert_eventually(fn -> Repo.get!(Run, id).state == "suspended" end)
+    timer = Repo.one!(Timer)
+    force_due(timer.id)
+    send(pid, :refresh)
+    # Synchronize with hydration, then model a database clock behind the wheel.
+    assert :ets.member(:sys.get_state(pid).table, timer.id)
+
+    Repo.update_all(from(t in Timer, where: t.id == ^timer.id),
+      set: [fires_at: DateTime.add(DateTime.utc_now(), 60, :second)]
+    )
+
+    send(pid, :tick)
+    state = :sys.get_state(pid)
+    assert Process.read_timer(state.tick_ref) <= 100
+    refute Repo.one!(Timer).fired
+    force_due(timer.id)
+    assert {:ok, %{result: {:ok, :fired}}} = Continuum.await(id, 1_000, journal: Postgres)
+  end
+
   test "cached due timers back off when their run cannot be claimed" do
     pid = ensure_timer_wheel!()
 

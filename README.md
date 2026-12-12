@@ -224,7 +224,7 @@ Add Continuum and a Postgres driver to your dependencies:
 ```elixir
 def deps do
   [
-    {:continuum, "~> 0.9.3"},
+    {:continuum, "~> 0.9.4"},
     {:postgrex, "~> 0.22.4"}
   ]
 end
@@ -324,8 +324,7 @@ end
   100 historical slots and queues missing occurrences with `execute: true`.
   Retrying preserves existing run IDs and the next scheduled occurrence.
 
-Both features work on PostgreSQL and SQLite. Upgrading from v0.9.0, v0.9.1,
-or v0.9.2 requires no database migration. [Scheduling examples](https://github.com/Yyeger/Continuum/blob/v0.9.3/guides/schedules.md)
+Both features work on PostgreSQL and SQLite. No migration is needed from v0.9.x. [Scheduling examples](https://github.com/Yyeger/Continuum/blob/v0.9.4/guides/schedules.md)
 
 ### Operations & observability
 
@@ -430,7 +429,7 @@ Upgrading? See the [migration guides](https://github.com/Yyeger/Continuum/tree/m
 
 ## Status
 
-Continuum is **v0.9.3 (pre-1.0)**. The durable engine, determinism enforcement,
+Continuum is **v0.9.4 (pre-1.0)**. The durable engine, determinism enforcement,
 workflow composition, observability, and clustering surface are implemented and
 covered by tests, including crash-resume, lease-fencing races, and
 property-based replay. APIs may still change before 1.0 — pin to a specific

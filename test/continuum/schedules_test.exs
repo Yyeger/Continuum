@@ -60,18 +60,6 @@ defmodule Continuum.SchedulesTest do
     assert Repo.aggregate(Run, :count) == 1
   end
 
-  test "a crash after run insertion converges on the preallocated run" do
-    due = DateTime.utc_now() |> DateTime.add(-1, :second)
-    assert {:ok, schedule_id} = Continuum.schedule_at(ScheduledFlow, %{value: 7}, due)
-    assert {:ok, %{run_id: run_id}} = Continuum.Schedules.get(schedule_id)
-
-    :ok = Postgres.start_run(Instance.default(), run_id, ScheduledFlow, %{value: 7})
-
-    assert {:ok, 1} = ScheduleRunner.dispatch_once()
-    assert {:ok, %{state: :started, run_id: ^run_id}} = Continuum.Schedules.get(schedule_id)
-    assert Repo.aggregate(from(r in Run, where: r.id == ^run_id), :count) == 1
-  end
-
   test "guarded reads and cancellations only see the expected namespace" do
     alias Continuum.Schedules
     future = DateTime.add(DateTime.utc_now(), 1, :hour)

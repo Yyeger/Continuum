@@ -1,9 +1,165 @@
 # Continuum roadmap
 
-Current package version: **0.9.3**. The version in `mix.exs` and the published sections
-of [CHANGELOG.md](CHANGELOG.md) define release status. Work under Unreleased is
-not yet a release. This roadmap records the bounded scope accepted for the
-current task; it does not assign new release numbers or feature deadlines.
+The current package version is **0.9.4**. See [mix.exs](mix.exs) and
+the [changelog](CHANGELOG.md) for release notes and verification.
+Milestones from v0.9.5 through v1.0.0 are proposals.
+
+## v0.9.4 — Reliability and developer experience
+
+The following release checklist records the original findings and acceptance
+criteria. The fixes preserve v0.9.0 schemas and journal and snapshot formats.
+
+The December 12, 2026 review reproduced all nine findings in steps 1–4 on
+**PostgreSQL 18 and SQLite** at [`d543046`](https://github.com/Yyeger/Continuum/commit/d543046c663e711787e0b4143e741699354b36a2).
+All six [CI jobs](https://github.com/Yyeger/Continuum/actions/runs/48968266147)
+passed at that commit. The findings below came from separate, temporary
+checks. Each fix should add a regression test that fails on the reviewed code.
+
+### 1. Protect live workflows during cleanup
+
+- **High — [Pruning can strand a parent](lib/continuum/pruner.ex).** A child
+  finishes while its parent waits for a signal. If the child's retention
+  expires, pruning deletes the result. After the signal arrives,
+  `await_child/1` treats the missing child as pending and the parent stays
+  suspended. Check for live parents during planning and again before deletion.
+  Verify that the parent receives the same result with and without pruning,
+  and that expired chains become eligible once the parent is terminal.
+- **High — [Archival forgets signal delivery IDs](lib/mix/tasks/continuum.archive_continued_chains.ex).**
+  After a workflow consumes a signal and calls `continue_as_new/1`, retrying
+  the same delivery returns `:duplicate`. Archiving the predecessor changes
+  that response to `:delivered` and adds a second mailbox entry. Preserve
+  deduplication for the live chain across archival. Test retries through both
+  the original run ID and the successor.
+
+### 2. Make scheduled starts reliable
+
+- **High — [An unrelated run can satisfy a schedule](lib/continuum/runtime/schedule_runner.ex).**
+  Reusing an existing `:run_id` marks the schedule as started without running
+  its work. Verify that an existing run belongs to the same occurrence before
+  treating it as a successful retry. Report a collision explicitly and retain
+  crash recovery for a genuine retry.
+- **High — [One unreadable input blocks a batch](lib/continuum/runtime/schedule_runner.ex).**
+  The runner decodes the entire batch after claiming it. One decoding failure
+  left both the bad row and a healthy row in `starting` with no recorded error.
+  Handle failures per occurrence, apply the bounded retry policy and verify
+  that healthy work starts in the same poll.
+- **Medium — [Whole-second UTC timestamps fail](guides/schedules.md#recurring-utc-intervals).**
+  The guide's `~U[2026-10-01 12:00:00Z]` raises an Ecto precision error in
+  both [`schedule_at/4`](lib/continuum/schedules.ex) and
+  [`schedule_every/4`](lib/continuum/recurring_schedules.ex). Normalize UTC
+  timestamps to microsecond precision without changing the instant. Cover
+  whole seconds, milliseconds and microseconds, including `Multi.schedule_at/6`.
+
+### 3. Enforce unique delivery and preserve workflow results
+
+- **Medium — [Unique operations accept nil keys](lib/continuum.ex).** Two
+  `start_unique/3` calls with `idempotency_key: nil` started separate runs.
+  Two `signal_unique/5` calls with a nil delivery ID both delivered. Reject
+  missing or invalid keys before writing anything. Keep unkeyed `start/3`
+  and `signal/4` available.
+- **Medium — [Ordinary results can redirect await](lib/continuum/runtime/engine.ex).**
+  A workflow returning `{:continued, id}` caused `await/3` to return another
+  run's result. Check recorded continuation links before following a successor.
+  Test ordinary tuples, genuine continuations and child waits.
+
+### 4. Fix Observer inspection and notifications
+
+- **Medium — [Redaction can crash activity inspection](lib/continuum/observer.ex).**
+  A redactor returning `:redacted` causes `list_activity_tasks/2` to raise
+  `BadMapError`. Handle non-map redactions safely and verify that the run
+  detail page renders without exposing the original arguments.
+- **Low — [Completion notifications are duplicated](lib/continuum/runtime/engine.ex).**
+  One completed run produced two `:run_finished` messages and two
+  `:run_state_changed` messages. Give each transition one broadcaster and
+  verify one notification per topic for a normal completion.
+
+### 5. Restore the example application and test a clean install
+
+The [orders example](examples/continuum_example_orders/README.md) has two
+independent problems reproduced on a fresh PostgreSQL database.
+
+- All ten [example migrations](examples/continuum_example_orders/priv/repo/migrations)
+  succeeded, but the schema lacked the schedule, recurring schedule and ingress
+  key tables. It also lacked run idempotency, activity queue, signal correlation
+  and timer ownership columns. Bring the example up to the current schema.
+- With the current generated schema, the approved order, rejected order and
+  subscription workflows completed. The [smoke script](examples/continuum_example_orders/scripts/smoke_test.exs)
+  then raised `KeyError` on `page.total`. Use `entries` and `next_cursor` exposed
+  by [`Continuum.Page`](lib/continuum/page.ex) and scope assertions to each
+  smoke run so the script can run twice against the same database.
+
+Add a dedicated [CI job](.github/workflows/ci.yml) that starts with an empty
+database, applies the example's own migrations and runs the smoke script.
+Keep the existing dependency audit and in-memory tests.
+
+### 6. Verify the release candidate
+
+- Include the dependency fixes already on `main` in `d543046`. Run
+  `mix hex.audit` for both committed lockfiles and the minimum and latest
+  unlocked dependency sets.
+- Run the regular suite with seeds `0`, `1`, `42`, `100`, `1000` and `99999`.
+  Run `mix test.cluster` separately to avoid sharing database state with
+  another suite. Check offline replay, existing golden histories and the
+  `CONTINUUM_PARANOID=1` replay sweep.
+- Check formatting, compilation with warnings as errors, strict Credo,
+  generated documentation links, the downstream consumer and `mix hex.build`.
+  Record the results and any upgrade instructions in the release notes.
+
+## Later milestones under consideration
+
+### v0.9.5 — Observer and developer experience
+
+Make it easy to answer three questions from the [Observer](guides/observer.md).
+Which runs need attention? What is each run waiting for? What can an operator
+safely do next?
+
+| Feature | Expected behavior | Estimated effort |
+|---|---|---|
+| Namespace selector | Show authorized namespaces, including the example's `retail` and `enterprise` runs, which the default index omits. | Small |
+| Summary dashboard | Show running, suspended, failed and completed counts for the selected scope. | Medium |
+| Execution timeline | Show activities, signals, timers and retries in journal order. | Medium |
+| Execution tree | Navigate parents, children and continuations without copying run IDs. | Medium |
+| Schedule management | Inspect upcoming work, pause or resume definitions and preview backfills. | Medium |
+| Activity retries | Show the existing retry plan and require confirmation before execution. | Medium |
+| Read-only mode | Let hosts disable mutations in the UI and on the server while retaining inspection and replay. | Medium |
+| Responsive layout and dark mode | Keep run details, timelines and controls usable on narrow screens and in both themes. | Small–medium |
+
+Keep authorization in the host application. Demonstrate the updated Observer
+in the README with fresh screenshots and a concise feature comparison.
+
+### v0.9.6 — Operational reliability and onboarding
+
+- Add an opt-in activity heartbeat timeout so stalled work can be retried
+  before its overall deadline. Distinguish application progress from automatic
+  lease renewal. Verify that a timed-out attempt cannot commit a late result.
+- Explore `mix continuum.install` for guided setup and `mix continuum.doctor`
+  for checking schema, runtime configuration and missing workflow versions.
+- Add a SQLite quickstart requiring no external database service. Extend the
+  orders example to demonstrate payments, retries, compensation, scheduling
+  and recovery after a crash.
+
+### v0.10.0 — Named read-only workflow queries
+
+Let callers ask a workflow for business state, such as whether an order is
+waiting for fraud review, without interpreting journal events. The proposed
+`Continuum.query(run_id, :order_status)` API should use the pinned workflow
+version, bound replay work and produce the same answer with or without a
+snapshot. Verify that queries cannot schedule effects or mutate history.
+Track the design in [issue #2](https://github.com/Yyeger/Continuum/issues/2).
+
+### v0.11.0 — Cron and timezone-aware schedules
+
+Extend [interval scheduling](guides/schedules.md) with calendar rules, such
+as invoicing at 09:00 on the first day of each month in `Europe/Rome`.
+Define how skipped and repeated local times, timezone data changes, downtime
+and overlap affect occurrence identity. Keep existing UTC intervals stable.
+See [issue #1](https://github.com/Yyeger/Continuum/issues/1).
+
+### v1.0.0 — Public API stability
+
+Review the [public result types](guides/public-types.md), document compatibility
+guarantees and verify migration and replay paths against earlier releases
+before freezing the public API. See [issue #3](https://github.com/Yyeger/Continuum/issues/3).
 
 ## v0.9.3 scheduling features
 

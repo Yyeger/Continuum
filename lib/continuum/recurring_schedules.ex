@@ -260,7 +260,7 @@ defmodule Continuum.RecurringSchedules do
            overlap_policy: Atom.to_string(overlap),
            missed_policy: Atom.to_string(missed),
            max_catch_up: max_catch_up,
-           next_occurrence_at: DateTime.truncate(starts_at, :microsecond),
+           next_occurrence_at: SQL.usec(starts_at),
            namespace: namespace
          }}
 

@@ -63,6 +63,11 @@ cross tenants.
 
 ## Smoke Test
 
+Run `PHX_SERVER=false mix run scripts/smoke_test.exs` after migrating to
+check both decisions, a subscription and namespace isolation. It is safe to
+repeat against the same database. Override `PGPORT`, `PGDATABASE`, `PGUSER`
+and `PGPASSWORD` to use another local PostgreSQL instance.
+
 Start an order:
 
 ```bash

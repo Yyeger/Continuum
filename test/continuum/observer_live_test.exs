@@ -157,6 +157,44 @@ defmodule Continuum.ObserverLiveTest do
     assert html =~ "77"
   end
 
+  test "a redactor can replace an entire activity without exposing arguments or progress" do
+    {:ok, run_id} = Continuum.Test.start_postgres(SideEffectFlow, %{value: 5})
+    assert {:ok, %{state: :completed}} = await_postgres(run_id)
+    now = DateTime.utc_now()
+
+    Repo.insert!(%Continuum.Schema.ActivityTask{
+      id: Ecto.UUID.generate(),
+      run_id: run_id,
+      seq: 1,
+      mfa: :erlang.term_to_binary(%{mfa: {__MODULE__, :work, ["private argument"]}}),
+      attempt: 1,
+      state: "completed",
+      scheduled_at: now,
+      available_at: now,
+      last_heartbeat_at: now,
+      heartbeat_details: :erlang.term_to_binary("private progress")
+    })
+
+    previous = Application.fetch_env(:continuum, :observer_redactor)
+    Application.put_env(:continuum, :observer_redactor, fn _ -> :redacted end)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:continuum, :observer_redactor, value)
+        :error -> Application.delete_env(:continuum, :observer_redactor)
+      end
+    end)
+
+    assert {:ok, [%{mfa: :redacted, heartbeat_details: :redacted}]} =
+             Continuum.Observer.list_activity_tasks(run_id)
+
+    {:ok, _view, html} = live(build_conn(), "/continuum/runs/#{run_id}")
+    assert html =~ "Last heartbeat"
+    assert html =~ ":redacted"
+    refute html =~ "private argument"
+    refute html =~ "private progress"
+  end
+
   test "run detail renders valid lineage links" do
     run_ids =
       for value <- 1..4 do

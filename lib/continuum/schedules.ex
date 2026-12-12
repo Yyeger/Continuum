@@ -13,8 +13,8 @@ defmodule Continuum.Schedules do
 
   import Ecto.Query
 
-  alias Continuum.{DurableTerm, Runtime.Instance}
-  alias Continuum.Runtime.NamespacePrecondition
+  alias Continuum.DurableTerm
+  alias Continuum.Runtime.{Instance, NamespacePrecondition, SQL}
   alias Continuum.Schema.Schedule
 
   @doc """
@@ -88,7 +88,7 @@ defmodule Continuum.Schedules do
           namespace: normalize_namespace(Keyword.get(opts, :namespace, "default")),
           attributes: attributes,
           trace_context: Keyword.get(opts, :trace_context),
-          scheduled_at: DateTime.truncate(scheduled_at, :microsecond),
+          scheduled_at: SQL.usec(scheduled_at),
           state: "scheduled",
           attempt: 0,
           inserted_at: now
@@ -125,7 +125,10 @@ defmodule Continuum.Schedules do
     end
   end
 
-  @doc "Loads a schedule for operational inspection."
+  @doc """
+  Loads a schedule for operational inspection. If the stored input cannot be
+  decoded, the result includes `:input_error` and sets `:input` to `nil`.
+  """
   @spec get(binary(), keyword()) :: {:ok, map()} | {:error, :not_found | term()}
   def get(schedule_id, opts \\ []) do
     instance = Instance.lookup(Keyword.get(opts, :instance, Continuum))
@@ -147,7 +150,6 @@ defmodule Continuum.Schedules do
       occurrence_at: schedule.occurrence_at,
       workflow: schedule.workflow,
       version_hash: schedule.version_hash,
-      input: DurableTerm.decode!(schedule.input),
       namespace: schedule.namespace,
       attributes: schedule.attributes,
       scheduled_at: schedule.scheduled_at,
@@ -156,7 +158,13 @@ defmodule Continuum.Schedules do
       started_at: schedule.started_at,
       last_error: schedule.last_error
     }
+    |> with_input(DurableTerm.decode(schedule.input))
   end
+
+  defp with_input(schedule, {:ok, input}), do: Map.put(schedule, :input, input)
+
+  defp with_input(schedule, {:error, error}),
+    do: Map.merge(schedule, %{input: nil, input_error: error.kind})
 
   defp decode_state("skipped"), do: :skipped
   defp decode_state(state), do: Continuum.DurableTerm.atom_from_binary!(state, :schedule_state)

@@ -1,9 +1,7 @@
 # CLAUDE.md
 
-Orientation for agents working on Continuum. Current package version: **0.9.3**.
-v0.9.3 adds transactional scheduling and historical interval backfills on
-PostgreSQL and SQLite. The [changelog](CHANGELOG.md) records the earlier
-namespace guards, run lineage filters, and dependency updates.
+Orientation for agents working on Continuum. Current package version: **0.9.4**.
+The [changelog](CHANGELOG.md) records release verification and upgrade steps.
 
 [ROADMAP.md](ROADMAP.md) is the current scope record. Setup and verification
 commands are below, and the [guides](guides/) document supported behavior.

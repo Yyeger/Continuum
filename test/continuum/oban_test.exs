@@ -480,7 +480,7 @@ defmodule Continuum.ObanTest do
 
     instance_name = unique_name("continuum")
 
-    {:ok, _supervisor} =
+    children =
       Continuum.children(
         name: instance_name,
         repo: Repo,
@@ -491,9 +491,27 @@ defmodule Continuum.ObanTest do
         recovery: false,
         snapshotter: false,
         timer_wheel: false,
-        signal_router: false
+        signal_router: false,
+        schedule_runner: false,
+        # Keep setup independent of every other workflow loaded by the suite.
+        workflow_modules: [
+          DoubleFlow,
+          RetryFlow,
+          TimeoutFlow,
+          UnsafeErrorFlow,
+          IdempotentFlow,
+          SagaFlow,
+          BlockingFlow
+        ]
       )
-      |> Supervisor.start_link(strategy: :one_for_one)
+
+    start_supervised!(%{
+      id: instance_name,
+      start: {Supervisor, :start_link, [children, [strategy: :one_for_one]]},
+      type: :supervisor
+    })
+
+    on_exit(fn -> :persistent_term.erase({Instance, instance_name}) end)
 
     Instance.lookup(instance_name)
   end

@@ -100,15 +100,18 @@ defmodule Continuum.Pruner do
             min(r.completed_at) AS oldest_completed_at,
             max(r.completed_at) AS newest_completed_at,
             min(r.state IN ('completed', 'failed', 'cancelled')) AS terminal,
+            min(parent.id IS NULL OR parent.state IN ('completed', 'failed', 'cancelled')) AS parents_terminal,
             min(r.completed_at IS NOT NULL) AS completed,
             min(r.retention_until IS NOT NULL AND r.retention_until < ?1) AS expired,
             min(r.completed_at < ?2) AS older_than_cutoff
           FROM continuum_runs r
+          LEFT JOIN continuum_runs parent ON parent.id = r.parent_run_id
           GROUP BY COALESCE(r.correlation_id, r.id)
         )
         SELECT cs.logical_id, cs.members, cs.oldest_completed_at, cs.newest_completed_at
         FROM chain_stats cs
         WHERE cs.terminal
+          AND cs.parents_terminal
           AND cs.completed
           AND cs.expired
           AND cs.older_than_cutoff
@@ -153,17 +156,20 @@ defmodule Continuum.Pruner do
             min(r.completed_at) AS oldest_completed_at,
             max(r.completed_at) AS newest_completed_at,
             bool_and(r.state = ANY($1)) AS terminal,
+            bool_and(parent.id IS NULL OR parent.state = ANY($1)) AS parents_terminal,
             bool_and(r.completed_at IS NOT NULL) AS completed,
             bool_and(r.retention_until IS NOT NULL AND r.retention_until < now()) AS expired,
             bool_and(
               r.completed_at < (now() - ($2::int * interval '1 day'))
             ) AS older_than_cutoff
           FROM continuum_runs r
+          LEFT JOIN continuum_runs parent ON parent.id = r.parent_run_id
           GROUP BY COALESCE(r.correlation_id, r.id)
         )
         SELECT cs.logical_id::text, cs.run_ids, cs.oldest_completed_at, cs.newest_completed_at
         FROM chain_stats cs
         WHERE cs.terminal
+          AND cs.parents_terminal
           AND cs.completed
           AND cs.expired
           AND cs.older_than_cutoff
@@ -190,6 +196,7 @@ defmodule Continuum.Pruner do
 
   defp execute_transaction!(repo, plan) do
     run_ids = plan.run_ids
+    lock_parents!(repo, run_ids)
 
     locked =
       repo.all(
@@ -224,6 +231,19 @@ defmodule Continuum.Pruner do
       deleted_run_count: deleted_run_count,
       deleted_idempotency_count: deleted_idempotency_count
     })
+  end
+
+  # A failed parent can be retried after planning. Lock it first, in the
+  # same order as cancellation, and keep it terminal through deletion.
+  defp lock_parents!(repo, run_ids) do
+    parent_ids = from(r in Run, where: r.id in ^run_ids, select: r.parent_run_id)
+
+    states =
+      from(p in Run, where: p.id in subquery(parent_ids), order_by: p.id, select: p.state)
+      |> SQL.for_update(repo)
+      |> repo.all()
+
+    if Enum.any?(states, &(&1 not in @terminal_states)), do: repo.rollback(:plan_changed)
   end
 
   defp still_prunable?({_id, state, %DateTime{} = retention_until})

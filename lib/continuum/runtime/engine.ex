@@ -234,14 +234,16 @@ defmodule Continuum.Runtime.Engine do
   defp deadline(:infinity), do: :infinity
   defp deadline(timeout), do: System.monotonic_time(:millisecond) + timeout
 
-  # A run that continued as new completes with the internal {:continued, next}
-  # marker. Follow the chain and await the successor so callers holding the
-  # chain-root id get the final terminal result, never the sentinel.
+  # A continuation can commit while waiting. The tuple is also a valid
+  # workflow result, so only a recorded link can redirect the await.
   defp await_chain(instance, run_id, deadline, journal) do
     case do_await(instance, run_id, deadline, journal) do
-      {:ok, %{state: :completed, result: {:continued, next_run_id}}}
-      when is_binary(next_run_id) ->
-        await_chain(instance, next_run_id, deadline, journal)
+      {:ok, %{state: :completed, result: {:continued, _}}} = result
+      when is_durable_journal(journal) ->
+        case journal.resolve_chain_tip(instance, run_id) do
+          ^run_id -> result
+          successor -> await_chain(instance, successor, deadline, journal)
+        end
 
       result ->
         result
@@ -840,8 +842,9 @@ defmodule Continuum.Runtime.Engine do
   defp snapshot_steps(%Continuum.Snapshot{steps_by_seq: steps}), do: steps || %{}
 
   defp complete_run(state, result) do
+    # The journal owns completion and failure notifications, including when
+    # terminal writes come from outside the engine.
     :ok = state.journal.complete!(state.instance, state.run_id, result, state.lease_token)
-    :ok = broadcast_run_finished(state.instance, state.run_id, :completed, result)
 
     Telemetry.execute([:continuum, :run, :completed], %{}, run_metadata(state))
 
@@ -857,8 +860,6 @@ defmodule Continuum.Runtime.Engine do
     # The Dispatcher claims the fresh run on its next poll.
     :ok =
       broadcast_run_finished(state.instance, state.run_id, :completed, {:continued, next_run_id})
-
-    Continuum.Observer.broadcast_run_state_changed(state.instance, state.run_id, :completed)
 
     %{state | status: :completed, result: {:continued, next_run_id}}
   end
@@ -878,7 +879,6 @@ defmodule Continuum.Runtime.Engine do
 
   defp fail_run(state, journal_error, state_error) do
     :ok = state.journal.fail!(state.instance, state.run_id, journal_error, state.lease_token)
-    :ok = broadcast_run_finished(state.instance, state.run_id, :failed, state_error)
 
     Telemetry.execute(
       [:continuum, :run, :failed],

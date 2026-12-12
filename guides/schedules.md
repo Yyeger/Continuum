@@ -14,6 +14,13 @@ The schedule stores its workflow version, input, namespace, attributes, and a
 preallocated run ID. The schedule runner claims due rows in bounded pages.
 Retries after a node or process crash converge on that same run ID, so one
 scheduled occurrence cannot create multiple workflow runs.
+UTC timestamps may use whole seconds, milliseconds or microseconds. Continuum
+pads missing fractional digits when writing the schedule.
+
+If you supply `:run_id`, choose a fresh UUID. The runner verifies the occurrence's
+ingress key, namespace, workflow version and input before accepting an existing
+run after a crash. A conflicting run ID or a key reserved by another run fails
+the schedule immediately. Reserve the `schedule:<schedule_id>` key for the runner.
 
 Inspect or cancel a schedule before dispatch starts:
 
@@ -69,6 +76,10 @@ workflow version loaded — is returned to `scheduled` with the failure recorded
 that grows from five seconds to five minutes. After twelve attempts the schedule
 moves to the terminal `failed` state, stops consuming a claim slot, logs, and
 emits `[:continuum, :schedule, :failed]`.
+
+An unreadable input follows the same backoff policy. Other occurrences in the
+batch still start. `Schedules.get/2` exposes the recorded error and returns
+`input: nil, input_error: :undecodable` when this node cannot decode the input.
 
 Failed schedules are actionable findings in `Continuum.Health`:
 

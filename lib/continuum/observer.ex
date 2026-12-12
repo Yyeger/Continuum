@@ -200,7 +200,11 @@ defmodule Continuum.Observer do
           )
         )
         |> Enum.map(fn task ->
-          decoded_task = decode_payload(task.mfa, opts)
+          mfa =
+            case decode_payload(task.mfa, opts) do
+              %{mfa: mfa} -> mfa
+              redacted -> redacted
+            end
 
           %{
             id: task.id,
@@ -210,7 +214,7 @@ defmodule Continuum.Observer do
             attempt: task.attempt,
             queue: task.queue,
             priority: task.priority,
-            mfa: Map.get(decoded_task, :mfa, decoded_task),
+            mfa: mfa,
             last_heartbeat_at: task.last_heartbeat_at,
             heartbeat_details: decode_payload(task.heartbeat_details, opts)
           }

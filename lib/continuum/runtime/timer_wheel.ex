@@ -18,7 +18,7 @@ defmodule Continuum.Runtime.TimerWheel do
   import Ecto.Query
 
   alias Continuum.{Runtime.Engine, Runtime.Instance, Runtime.Journal, Runtime.SQL, Telemetry}
-  alias Continuum.Schema.Timer
+  alias Continuum.Schema.{Run, Timer}
 
   @default_refresh_ms 30_000
   @default_window_ms 60_000
@@ -258,8 +258,7 @@ defmodule Continuum.Runtime.TimerWheel do
           announce_fired(state.instance, timer)
         end)
 
-        pending_ids = purge_resolved_cached_timers(state, due_ids)
-        backoff_unclaimable_cached_timers(state, due_ids, timers, pending_ids)
+        refresh_pending_timers(state, due_ids, timers)
 
       {:error, reason} ->
         Logger.error("TimerWheel tick failed: #{inspect(reason)}")
@@ -364,39 +363,36 @@ defmodule Continuum.Runtime.TimerWheel do
     |> Enum.sort_by(fn {_timer_id, _run_id, fires_at_ms} -> fires_at_ms end)
   end
 
-  defp purge_resolved_cached_timers(_state, []), do: MapSet.new()
+  defp refresh_pending_timers(_state, [], _timers), do: :ok
 
-  defp purge_resolved_cached_timers(state, timer_ids) do
+  defp refresh_pending_timers(state, due_ids, timers) do
+    # The host can tick slightly ahead of PostgreSQL, or SKIP LOCKED can miss
+    # a row during lease renewal. Keep the short retry for a live lease.
+    # Only park orphaned timers until the next refresh.
+    now = SQL.utc_now()
+
     pending =
       state.instance.repo.all(
         from(t in Timer,
-          where: t.id in ^timer_ids and t.fired == false,
-          select: t.id
+          left_join: r in Run,
+          on: r.id == t.run_id,
+          where: t.id in ^due_ids and t.fired == false,
+          select: {t.id, r.state, r.lease_token, r.lease_expires_at}
         )
       )
-      |> MapSet.new()
 
-    timer_ids
-    |> Enum.reject(&MapSet.member?(pending, &1))
-    |> Enum.each(&:ets.delete(state.table, &1))
+    ids = MapSet.new(pending, &elem(&1, 0))
 
-    pending
-  end
+    for id <- due_ids, not MapSet.member?(ids, id), do: :ets.delete(state.table, id)
 
-  defp backoff_unclaimable_cached_timers(state, due_ids, timers, pending_ids) do
-    # A full batch may simply mean more claimable timers are waiting, so keep
-    # the short retry until the batch drains. Once there is spare capacity,
-    # every still-pending due id that was not returned is currently
-    # unclaimable (typically its run has no live lease). Delay those entries
-    # until the next refresh instead of querying them ten times per second.
     if length(timers) < state.batch_size do
-      claimed_ids = timers |> Enum.map(& &1.id) |> MapSet.new()
-      retry_at_ms = System.system_time(:millisecond) + state.refresh_ms
+      retry_at = System.system_time(:millisecond) + state.refresh_ms
 
-      due_ids
-      |> Enum.reject(&MapSet.member?(claimed_ids, &1))
-      |> Enum.filter(&MapSet.member?(pending_ids, &1))
-      |> Enum.each(&:ets.update_element(state.table, &1, {3, retry_at_ms}))
+      for {id, status, token, expires_at} <- pending,
+          status not in ["suspended", "running"] or is_nil(token) or is_nil(expires_at) or
+            not DateTime.after?(expires_at, now) do
+        :ets.update_element(state.table, id, {3, retry_at})
+      end
     end
 
     :ok

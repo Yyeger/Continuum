@@ -103,18 +103,9 @@ defmodule Continuum.Runtime.ScheduleRunner do
     ]
 
     case instance.repo.query(sql, params) do
-      {:ok, %{rows: rows}} ->
-        {:ok, Enum.map(rows, fn row -> row |> decode_attributes() |> decode_claim() end)}
-
-      {:error, reason} ->
-        {:error, reason}
+      {:ok, %{rows: rows}} -> {:ok, Enum.map(rows, &claim_fields/1)}
+      {:error, reason} -> {:error, reason}
     end
-  end
-
-  # SQLite returns the JSON attributes column as text.
-  defp decode_attributes([id, run_id, workflow, hash, input, namespace, attrs, trace, attempt]) do
-    attrs = if is_binary(attrs), do: Jason.decode!(attrs), else: attrs
-    [id, run_id, workflow, hash, input, namespace, attrs, trace, attempt]
   end
 
   defp claim_postgres(instance, batch_size) do
@@ -143,12 +134,13 @@ defmodule Continuum.Runtime.ScheduleRunner do
     """
 
     case instance.repo.query(sql, [@stale_claim_seconds, min(batch_size, 1_000)]) do
-      {:ok, %{rows: rows}} -> {:ok, Enum.map(rows, &decode_claim/1)}
+      {:ok, %{rows: rows}} -> {:ok, Enum.map(rows, &claim_fields/1)}
       {:error, reason} -> {:error, reason}
     end
   end
 
-  defp decode_claim([
+  # Keep payloads opaque until each claim has its own error boundary.
+  defp claim_fields([
          id,
          run_id,
          workflow,
@@ -164,7 +156,7 @@ defmodule Continuum.Runtime.ScheduleRunner do
       run_id: run_id,
       workflow: workflow,
       version_hash: version_hash,
-      input: DurableTerm.decode!(input),
+      input: input,
       namespace: namespace,
       attributes: attributes || %{},
       trace_context: trace_context,
@@ -173,38 +165,81 @@ defmodule Continuum.Runtime.ScheduleRunner do
   end
 
   defp start_schedule(instance, schedule) do
-    if instance.repo.exists?(from(r in Run, where: r.id == ^schedule.run_id)) do
-      mark_started(instance, schedule)
-    else
-      case Continuum.VersionRegistry.resolve(
-             schedule.workflow,
-             schedule.version_hash,
-             instance
-           ) do
-        {:ok, %{entrypoint: entrypoint}} ->
-          opts = [
-            instance: instance,
-            journal: Continuum.Runtime.Journal.for_repo(instance.repo),
-            run_id: schedule.run_id,
-            namespace: schedule.namespace,
-            attributes: schedule.attributes,
-            trace_context: schedule.trace_context,
-            idempotency_key: "schedule:#{schedule.id}"
-          ]
-
-          case Engine.start_run(entrypoint, schedule.input, opts) do
-            {:ok, _run_id} -> mark_started(instance, schedule)
-            {:error, {:already_started, _run_id}} -> mark_started(instance, schedule)
-            {:error, reason} -> retry_later(instance, schedule, reason)
-          end
-
-        {:error, reason} ->
-          retry_later(instance, schedule, reason)
-      end
+    case existing_start(instance.repo, schedule) || start_new(instance, schedule) do
+      :ok -> mark_started(instance, schedule)
+      {:collision, reason} -> give_up(instance, schedule, inspect(reason))
+      {:error, reason} -> retry_later(instance, schedule, reason)
     end
   rescue
     error -> retry_later(instance, schedule, error)
   end
+
+  # A caller can supply a run ID. Only the occurrence's scoped ingress key and
+  # pinned workflow identify a prior successful start in the crash window.
+  defp existing_start(repo, schedule) do
+    key = occurrence_key(schedule)
+
+    case repo.one(
+           from(r in Run,
+             where: r.id == ^schedule.run_id,
+             select: {r.idempotency_key, r.workflow, r.version_hash, r.namespace, r.input}
+           )
+         ) do
+      nil ->
+        nil
+
+      {^key, workflow, hash, namespace, input}
+      when workflow == schedule.workflow and hash == schedule.version_hash and
+             namespace == schedule.namespace ->
+        # Equivalent maps may have different ETF encodings across nodes.
+        if input == schedule.input or
+             DurableTerm.decode!(input) === DurableTerm.decode!(schedule.input),
+           do: :ok,
+           else: {:collision, :run_id_collision}
+
+      _ ->
+        {:collision, :run_id_collision}
+    end
+  end
+
+  defp start_new(instance, schedule) do
+    with {:ok, input} <- DurableTerm.decode(schedule.input),
+         {:ok, %{entrypoint: entrypoint}} <-
+           Continuum.VersionRegistry.resolve(schedule.workflow, schedule.version_hash, instance) do
+      opts = [
+        instance: instance,
+        journal: Continuum.Runtime.Journal.for_repo(instance.repo),
+        run_id: schedule.run_id,
+        namespace: schedule.namespace,
+        attributes: decode_attributes(schedule.attributes),
+        trace_context: schedule.trace_context,
+        idempotency_key: occurrence_key(schedule)
+      ]
+
+      case Engine.start_run(entrypoint, input, opts) do
+        {:ok, _run_id} ->
+          :ok
+
+        {:error, reason} ->
+          existing_start(instance.repo, schedule) || start_error(schedule, reason)
+      end
+    end
+  end
+
+  # A committed ingress reservation outlives a pruned run. A local process
+  # collision, in contrast, returns a pid and may precede the run insert.
+  defp start_error(%{run_id: id}, {:already_started, id}) when is_binary(id), do: :ok
+
+  defp start_error(_schedule, {:already_started, id}) when is_binary(id),
+    do: {:collision, :idempotency_key_collision}
+
+  defp start_error(_schedule, reason), do: {:error, reason}
+
+  defp occurrence_key(schedule), do: "schedule:#{schedule.id}"
+
+  # SQLite returns the JSON attributes column as text.
+  defp decode_attributes(attrs) when is_binary(attrs), do: Jason.decode!(attrs)
+  defp decode_attributes(attrs), do: attrs
 
   defp mark_started(instance, schedule) do
     instance.repo.update_all(

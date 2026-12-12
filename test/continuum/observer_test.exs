@@ -17,6 +17,12 @@ defmodule Continuum.ObserverTest do
     end
   end
 
+  defmodule FailingFlow do
+    use Continuum.Workflow, version: 1
+
+    def run(_input), do: raise("workflow failed")
+  end
+
   defmodule TimerFlow do
     use Continuum.Workflow, version: 1
 
@@ -113,6 +119,31 @@ defmodule Continuum.ObserverTest do
 
     assert_receive {:run_state_changed, ^run_id, :running}
     assert_receive {:run_state_changed, ^run_id, :completed}
+  end
+
+  test "one notification per topic for each completed or failed run" do
+    assert :ok = Continuum.Observer.subscribe_runs()
+
+    for journal <- [Continuum.Runtime.Journal.InMemory, Continuum.Runtime.Journal.Postgres],
+        {workflow, state} <- [{SideEffectFlow, :completed}, {FailingFlow, :failed}] do
+      run_id = Ecto.UUID.generate()
+      assert :ok = Continuum.Observer.subscribe_run(run_id)
+
+      assert {:ok, ^run_id} =
+               Continuum.start(workflow, %{value: 42}, run_id: run_id, journal: journal)
+
+      assert_receive {:run_finished, ^run_id, ^state, payload}, 1_000
+      assert_receive {:run_state_changed, ^run_id, ^state}, 1_000
+
+      case state do
+        :completed -> assert payload == {:ok, 42}
+        :failed -> assert %Continuum.RunFailure{kind: :error} = payload
+      end
+
+      assert_eventually(fn -> Registry.lookup(Continuum.Runtime.Registry, run_id) == [] end)
+      refute_received {:run_finished, ^run_id, _, _}
+      refute_received {:run_state_changed, ^run_id, ^state}
+    end
   end
 
   test "send_signal uses the observer instance and advances a suspended run" do

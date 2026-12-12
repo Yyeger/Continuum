@@ -220,7 +220,8 @@ defmodule Continuum do
   @doc """
   Idempotently starts a workflow using the required `:idempotency_key` option.
 
-  Keys are scoped by namespace and workflow. Concurrent callers atomically
+  Keys must be nonempty UTF-8 strings of at most 255 bytes without NUL
+  characters. Keys are scoped by namespace and workflow. Concurrent callers atomically
   converge on one root run and receive either `:started` or `:existing`:
 
       Continuum.start_unique(MyFlow, input, idempotency_key: request_id)
@@ -229,16 +230,12 @@ defmodule Continuum do
   @spec start_unique(workflow_module(), input(), keyword()) ::
           {:ok, run_id(), :started | :existing} | {:error, term()}
   def start_unique(workflow_module, input, opts) do
-    case Keyword.fetch(opts, :idempotency_key) do
-      {:ok, _key} ->
-        case start(workflow_module, input, opts) do
-          {:ok, run_id} -> {:ok, run_id, :started}
-          {:error, {:already_started, run_id}} -> {:ok, run_id, :existing}
-          {:error, _reason} = error -> error
-        end
-
-      :error ->
-        {:error, :idempotency_key_required}
+    with :ok <- validate_unique_key(:idempotency_key, Keyword.get(opts, :idempotency_key)) do
+      case start(workflow_module, input, opts) do
+        {:ok, run_id} -> {:ok, run_id, :started}
+        {:error, {:already_started, run_id}} -> {:ok, run_id, :existing}
+        {:error, _reason} = error -> error
+      end
     end
   end
 
@@ -290,13 +287,33 @@ defmodule Continuum do
   @doc """
   Idempotently delivers a signal using a caller-supplied delivery ID.
 
+  Supply a nonempty UTF-8 string of at most 255 bytes without NUL characters.
   Delivery IDs are scoped to the logical `continue_as_new` chain and signal
   name, so a retried broker or HTTP message creates at most one mailbox entry.
   """
   @spec signal_unique(run_id(), atom(), term(), binary(), keyword()) ::
           {:ok, :delivered | :duplicate} | {:error, term()}
   def signal_unique(run_id, name, payload, delivery_id, opts \\ []) do
-    Continuum.Runtime.SignalRouter.deliver_unique(run_id, name, payload, delivery_id, opts)
+    with :ok <- validate_unique_key(:delivery_id, delivery_id) do
+      Continuum.Runtime.SignalRouter.deliver_unique(run_id, name, payload, delivery_id, opts)
+    end
+  end
+
+  defp validate_unique_key(:idempotency_key, nil), do: {:error, :idempotency_key_required}
+  defp validate_unique_key(:delivery_id, nil), do: {:error, :delivery_id_required}
+
+  defp validate_unique_key(field, key) do
+    cond do
+      is_binary(key) and byte_size(key) in 1..255 and String.valid?(key) and
+          not String.contains?(key, <<0>>) ->
+        :ok
+
+      field == :idempotency_key ->
+        {:error, :invalid_idempotency_key}
+
+      true ->
+        {:error, :invalid_delivery_id}
+    end
   end
 
   @doc """
