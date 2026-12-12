@@ -35,7 +35,7 @@ defmodule Continuum.Replay do
   import Ecto.Query
 
   alias Continuum.Replay.BoundedHistory
-  alias Continuum.Runtime.{Context, Instance, Journal, NamespacePrecondition}
+  alias Continuum.Runtime.{Context, Instance, Journal, NamespacePrecondition, SQL}
   alias Continuum.Schema.Run
 
   @type result ::
@@ -124,6 +124,7 @@ defmodule Continuum.Replay do
   def of_run(run_id, opts \\ []) when is_binary(run_id) do
     Context.reject_read_only!(:replay)
     instance = resolve_instance(opts)
+    run_id = SQL.normalize_id(instance.repo, run_id)
 
     with {:ok, run, entrypoint, snapshot, events} <- load_run(instance, run_id, opts) do
       input = Continuum.DurableTerm.decode!(run.input)

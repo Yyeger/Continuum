@@ -314,7 +314,9 @@ defmodule Continuum.Runtime.Lease do
 
     claims =
       Jason.encode!(
-        Enum.map(entries, fn {run_id, entry} -> [run_id, entry.owner, entry.token] end)
+        Enum.map(entries, fn {run_id, entry} ->
+          [Base.encode16(run_id), entry.owner, entry.token]
+        end)
       )
 
     sql = """
@@ -322,7 +324,7 @@ defmodule Continuum.Runtime.Lease do
     SET lease_heartbeat_at = ?1,
         lease_expires_at = ?2
     FROM (
-      SELECT json_extract(value, '$[0]') AS id,
+      SELECT CAST(unhex(json_extract(value, '$[0]')) AS TEXT) AS id,
              json_extract(value, '$[1]') AS owner,
              json_extract(value, '$[2]') AS token
       FROM json_each(?3)

@@ -60,7 +60,7 @@ defmodule Continuum.Runtime.Engine do
     instance = Instance.lookup(Keyword.get(opts, :instance, Continuum))
     opts = Keyword.put(opts, :instance, instance)
     journal = Keyword.get(opts, :journal, Instance.journal(instance))
-    run_id = registry_run_id(instance, journal, run_id)
+    run_id = registry_run_id(instance, journal, run_id, opts)
 
     with {:ok, reservation} <- reserve_claim(instance, opts) do
       opts = Keyword.put(opts, :claim_reservation, reservation)
@@ -84,11 +84,14 @@ defmodule Continuum.Runtime.Engine do
 
   # Signals and remote wakes use the spelling returned by the database.
   # Register the engine under that same ID even on the first start.
-  defp registry_run_id(instance, journal, id) when is_durable_journal(journal) do
-    Continuum.Runtime.SQL.normalize_id(instance.repo, id)
+  defp registry_run_id(instance, journal, id, opts) when is_durable_journal(journal) do
+    # Dispatcher and schedule claims already carry an exact stored ID.
+    if opts[:resume] || opts[:schedule_claim],
+      do: id,
+      else: Continuum.Runtime.SQL.normalize_id(instance.repo, id)
   end
 
-  defp registry_run_id(_instance, _journal, id), do: id
+  defp registry_run_id(_instance, _journal, id, _opts), do: id
 
   @doc false
   def start_link({workflow_module, input, run_id, opts}) do
@@ -245,8 +248,15 @@ defmodule Continuum.Runtime.Engine do
     instance = Instance.lookup(Keyword.get(opts, :instance, Continuum))
     journal = Keyword.get(opts, :journal, Instance.journal(instance))
 
-    with {:ok, run_id} <- NamespacePrecondition.resolve(instance, journal, run_id, opts) do
-      await_chain(instance, run_id, deadline, {journal, opts[:namespace]})
+    if is_durable_journal(journal) do
+      with {:ok, namespace} <- NamespacePrecondition.from_options(opts),
+           {:ok, target} <- journal.resolve_target(instance, run_id, namespace) do
+        await_chain(instance, target.id, deadline, {journal, namespace, target.start_id})
+      end
+    else
+      with {:ok, run_id} <- NamespacePrecondition.resolve(instance, journal, run_id, opts) do
+        do_await(instance, run_id, deadline, {journal, opts[:namespace], nil})
+      end
     end
   end
 
@@ -260,13 +270,18 @@ defmodule Continuum.Runtime.Engine do
 
   # A continuation can commit while waiting. The tuple is also a valid
   # workflow result, so only a recorded link can redirect the await.
-  defp await_chain(instance, run_id, deadline, {journal, _namespace} = source) do
+  defp await_chain(instance, run_id, deadline, {journal, namespace, start_id} = source) do
     case do_await(instance, run_id, deadline, source) do
-      {:ok, %{state: :completed, result: {:continued, _}}} = result
-      when is_durable_journal(journal) ->
-        case journal.resolve_chain_tip(instance, run_id) do
-          ^run_id -> result
-          successor -> await_chain(instance, successor, deadline, source)
+      {:ok, %{state: :completed, result: {:continued, _}}} = result ->
+        case journal.resolve_target(instance, run_id, namespace, start_id) do
+          {:ok, %{id: ^run_id}} ->
+            result
+
+          {:ok, target} ->
+            await_chain(instance, target.id, deadline, {journal, namespace, target.start_id})
+
+          {:error, _} = error ->
+            error
         end
 
       result ->
@@ -277,7 +292,7 @@ defmodule Continuum.Runtime.Engine do
   # The journal behaviour guarantees get_run/2, but only the built-in
   # adapters guarantee a terminal PubSub message. In particular, :infinity
   # must not turn a custom adapter's lack of a notification into a deadlock.
-  defp do_await(instance, run_id, deadline, {journal, _namespace} = source)
+  defp do_await(instance, run_id, deadline, {journal, _, _} = source)
        when not is_durable_journal(journal) and journal != Continuum.Runtime.Journal.InMemory do
     poll_until(instance, run_id, deadline, source)
   end
@@ -317,8 +332,13 @@ defmodule Continuum.Runtime.Engine do
     end
   end
 
-  defp poll_once(instance, run_id, {journal, namespace}) do
-    case NamespacePrecondition.get_run(instance, journal, run_id, namespace) do
+  defp poll_once(instance, run_id, {journal, namespace, start_id}) do
+    run =
+      if is_durable_journal(journal),
+        do: journal.get_run(instance, run_id, namespace, start_id),
+        else: NamespacePrecondition.get_run(instance, journal, run_id, namespace)
+
+    case run do
       nil ->
         {:error, :not_found}
 
@@ -349,15 +369,15 @@ defmodule Continuum.Runtime.Engine do
 
   @await_recheck_ms 250
 
-  defp await_run_finished(instance, run_id, deadline, {_journal, namespace} = source) do
+  defp await_run_finished(instance, run_id, deadline, {_, namespace, start_id} = source) do
     timeout = min(remaining_timeout(deadline), @await_recheck_ms)
 
     receive do
-      {:run_finished, ^run_id, state, payload} when is_nil(namespace) ->
+      {:run_finished, ^run_id, state, payload} when is_nil(namespace) and is_nil(start_id) ->
         await_result(run_id, state, payload)
 
-      # Broadcasts carry no namespace. A guarded waiter uses them only to
-      # wake up and obtains the actual result from the scoped journal row.
+      # Broadcasts carry neither a namespace nor a start identity. They can
+      # wake a durable waiter, but only the pinned row can supply its result.
       {:run_finished, ^run_id, _, _} ->
         recheck_await(instance, run_id, deadline, source)
     after
@@ -1191,6 +1211,7 @@ defmodule Continuum.Runtime.Engine do
 
   defp start_lease_opts(journal, instance, opts) when is_durable_journal(journal) do
     [
+      registered_run_id?: true,
       schedule_claim: Keyword.get(opts, :schedule_claim),
       owner: Keyword.get_lazy(opts, :lease_owner, fn -> Lease.owner(instance.name) end),
       ttl_seconds: Keyword.get(opts, :lease_ttl_seconds, 30)

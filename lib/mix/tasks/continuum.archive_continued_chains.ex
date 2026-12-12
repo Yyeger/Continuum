@@ -139,11 +139,7 @@ defmodule Mix.Tasks.Continuum.ArchiveContinuedChains do
 
   defp delete_run_ids(repo, run_ids, days) do
     SQL.history_transaction(repo, fn ->
-      Pruner.lock_parents!(repo, run_ids)
-
-      from(r in Run, where: r.id in ^run_ids, order_by: r.id, select: r.id)
-      |> SQL.for_update(repo)
-      |> repo.all()
+      Pruner.lock_runs!(repo, run_ids)
 
       eligible = MapSet.new(candidate_run_ids(repo, days))
       unless Enum.all?(run_ids, &MapSet.member?(eligible, &1)), do: repo.rollback(:plan_changed)

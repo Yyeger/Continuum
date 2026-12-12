@@ -22,9 +22,11 @@ expires or finishes without an available retry, prune the expired child chain
 first. The parent becomes eligible in a later batch once no child references
 remain.
 
-Retry preview and execution check child starts in both the parent's snapshot
-and subsequent journal events. If an unawaited child's entire chain has been
-removed, both return `{:error, :missing_child_history}`. A live await with
+Retry preview and execution check child starts in the parent's snapshot
+and subsequent journal events, plus any `ChildRef` passed in the input to
+`continue_as_new`. These checks still apply after the predecessor has been
+archived. If an unawaited child's entire chain has been removed, both
+return `{:error, :missing_child_history}`. A live await with
 no surviving child and no recorded outcome fails with the same reason.
 An archived child root with a surviving continuation remains available
 through its original ID.
@@ -60,7 +62,8 @@ mix continuum.runs.prune --repo MyApp.Repo \
 Run the task repeatedly until a dry run reports zero chains. Each execution
 locks the planned runs and rechecks the full chain membership, retention and
 original completion cutoff before deleting anything. If a retry has created a
-new cycle, `Continuum.Pruner.execute/2` returns `{:error, :plan_changed}`.
+new cycle or a child moves to another parent while the pruner waits for locks,
+`Continuum.Pruner.execute/2` returns `{:error, :plan_changed}`.
 Generate a fresh plan to review the current chain.
 
 On PostgreSQL, execute manual retries, pruning and chain archival at

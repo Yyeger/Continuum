@@ -120,6 +120,12 @@ defmodule Continuum.AstCheck do
       "query run state outside the workflow or through an activity",
     {Continuum.Replay, :run} => "replay runs outside workflow code",
     {Continuum.Replay, :of_run} => "replay runs outside workflow code",
+    {Continuum.Health, :repair} => "repair runtime state outside workflow code",
+    {Continuum.Observer, :repair_health} => "repair runtime state outside workflow code",
+    {Continuum.Observer, :cancel_run} => "cancel runs outside workflow code",
+    {Continuum.Observer, :send_signal} => "send signals outside workflow code",
+    {Continuum.Partitions, :ensure} => "maintain partitions outside workflow code",
+    {Continuum.Pruner, :execute} => "prune workflow histories outside workflow code",
     {Continuum, :start} =>
       "start root workflows outside workflow code; use await(child(MyWorkflow.run(input))) for children",
     {Continuum, :query} => "query run state outside the workflow or through an activity",
@@ -289,6 +295,9 @@ defmodule Continuum.AstCheck do
   # per-function hints above still win; this catches the rest of the module
   # without enumerating it (`:ets.select/2`, `File.rm_rf/1`, and so on).
   @forbidden_modules %{
+    Continuum.ActivityOperations => "manage activity tasks outside workflow code",
+    Continuum.Multi => "enqueue workflows in an application transaction outside workflow code",
+    Continuum.VersionRegistry => "manage workflow versions outside workflow code",
     Continuum.RecurringSchedules.Cron =>
       "calendar rules read mutable timezone data; use an activity",
     Continuum.RecurringSchedules => "schedule operations bypass the journal; use an activity",

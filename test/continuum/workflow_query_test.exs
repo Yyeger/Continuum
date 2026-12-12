@@ -67,6 +67,25 @@ defmodule Continuum.WorkflowQueryTest do
     end
   end
 
+  defmodule LegacyOperator do
+    import Continuum.ActivityOperations, only: [classify: 3]
+
+    def __continuum_workflow__ do
+      %{module: __MODULE__, version: 1, version_hash: :crypto.hash(:sha256, "legacy operator")}
+    end
+
+    def run({task_id, name}) do
+      classify(task_id, :non_retryable,
+        instance: name,
+        execute: true,
+        operator: "ops",
+        reason: "manual review"
+      )
+
+      Continuum.Workflow.set_query(:status, :classified)
+    end
+  end
+
   defmodule FirstEffect do
     use Continuum.Workflow
 
@@ -251,6 +270,23 @@ defmodule Continuum.WorkflowQueryTest do
              Continuum.Replay.run(LegacyDrain, instance.name, [])
 
     assert Continuum.ready?(opts)
+  end
+
+  test "a named query cannot classify an activity through a previously compiled workflow",
+       %{repo: repo, opts: opts, instance: instance, journal: journal} do
+    {:ok, run_id} = Continuum.start(Refunds, nil, opts)
+    assert {:ok, %{state: :completed}} = Continuum.Test.drive(run_id, opts)
+    [task | _] = repo.all(from(t in ActivityTask, where: t.run_id == ^run_id))
+    id = Ecto.UUID.generate()
+    input = {task.id, instance.name}
+    :ok = journal.start_run(instance, id, LegacyOperator, input, namespace: "retail")
+
+    assert {:error, :replay_failed} = Continuum.query(id, :status, opts)
+
+    assert {:error, {:error, %Continuum.ReadOnlyJournalError{operation: :classify}, _}} =
+             Continuum.Replay.run(LegacyOperator, input, [])
+
+    refute repo.exists?(Continuum.Schema.ActivityOperation)
   end
 
   test "a cancelled run can show a recorded wait until that history is removed",

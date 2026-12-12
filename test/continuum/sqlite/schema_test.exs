@@ -110,8 +110,22 @@ defmodule Continuum.SQLite.SchemaTest do
 
   test "the 0.11.0 upgrade assigns distinct start IDs and leaves legacy result ownership unknown" do
     with_upgrade("0.11.0", "add_continuum_run_and_result_identities", fn migration, opts ->
-      SQLiteRepo.query!("CREATE TABLE continuum_runs (id TEXT PRIMARY KEY)")
-      SQLiteRepo.query!("INSERT INTO continuum_runs VALUES ('a'), ('b')")
+      SQLiteRepo.query!("""
+      CREATE TABLE continuum_runs (
+        id TEXT PRIMARY KEY, namespace TEXT, state TEXT, correlation_id TEXT,
+        continued_from_run_id TEXT, parent_run_id TEXT
+      )
+      """)
+
+      SQLiteRepo.query!("""
+      INSERT INTO continuum_runs VALUES
+        ('a', 'retail', 'completed', 'a', NULL, NULL),
+        ('b', 'retail', 'completed', 'a', 'a', NULL),
+        ('c', 'retail', 'suspended', 'a', 'b', NULL),
+        ('child', 'retail', 'completed', 'child', NULL, 'a'),
+        ('other', 'billing', 'completed', 'other', NULL, 'a')
+      """)
+
       SQLiteRepo.query!("CREATE TABLE continuum_activity_results (run_id TEXT, result BLOB)")
 
       SQLiteRepo.query!(
@@ -121,9 +135,15 @@ defmodule Continuum.SQLite.SchemaTest do
       assert [1] = Ecto.Migrator.run(SQLiteRepo, [{1, migration}], :up, opts)
 
       assert [["a", <<_::128>> = first], ["b", <<_::128>> = second]] =
-               SQLiteRepo.query!("SELECT id, start_id FROM continuum_runs ORDER BY id").rows
+               SQLiteRepo.query!("SELECT id, start_id FROM continuum_runs ORDER BY id LIMIT 2").rows
 
       refute first == second
+
+      assert [["child", "c"], ["other", "a"]] =
+               SQLiteRepo.query!("""
+               SELECT id, parent_run_id FROM continuum_runs
+               WHERE parent_run_id IS NOT NULL ORDER BY id
+               """).rows
 
       assert [["a", <<1>>, nil], ["b", <<2>>, nil]] =
                SQLiteRepo.query!(
@@ -131,7 +151,7 @@ defmodule Continuum.SQLite.SchemaTest do
                ).rows
 
       assert [1] = Ecto.Migrator.run(SQLiteRepo, [{1, migration}], :down, opts)
-      assert [["a"], ["b"]] = SQLiteRepo.query!("SELECT * FROM continuum_runs ORDER BY id").rows
+      refute "start_id" in SQLiteRepo.query!("SELECT * FROM continuum_runs LIMIT 0").columns
 
       assert [["a", <<1>>], ["b", <<2>>]] =
                SQLiteRepo.query!("SELECT * FROM continuum_activity_results ORDER BY run_id").rows

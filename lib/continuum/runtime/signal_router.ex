@@ -67,7 +67,7 @@ defmodule Continuum.Runtime.SignalRouter do
   defp deliver_to_run(journal, instance, run_id, name, payload, opts)
        when is_durable_journal(journal) do
     with {:ok, namespace} <- NamespacePrecondition.from_options(opts),
-         {:ok, run} <- journal.signal_target(instance, run_id, namespace) do
+         {:ok, run} <- journal.resolve_target(instance, run_id, namespace) do
       validate_and_deliver(journal, instance, run, name, payload, opts)
     end
   end
@@ -372,7 +372,7 @@ defmodule Continuum.Runtime.SignalRouter do
     WITH local_runs AS (
       SELECT r.id, r.next_wakeup_at
       FROM continuum_runs AS r
-      WHERE r.id IN (SELECT value FROM json_each(?1))
+      WHERE r.id IN (#{SQL.sqlite_ids_sql("?1")})
         AND r.state IN ('running', 'suspended')
         AND r.lease_owner IS NOT NULL
         AND r.lease_token IS NOT NULL
@@ -396,7 +396,7 @@ defmodule Continuum.Runtime.SignalRouter do
     """
 
     now = SQL.utc_now()
-    params = [Jason.encode!(local_run_ids), SQL.timestamp(instance.repo, now)]
+    params = [SQL.sqlite_json_ids(local_run_ids), SQL.timestamp(instance.repo, now)]
 
     case instance.repo.query(sql, params) do
       {:ok, %{rows: rows}} ->

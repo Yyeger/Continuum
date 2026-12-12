@@ -872,6 +872,33 @@ defmodule Mix.Tasks.Continuum.Gen.Migration do
   end
 
   @doc false
+  def child_handoffs_sql do
+    """
+    WITH RECURSIVE lineage AS (
+      SELECT r.id, r.continued_from_run_id, r.correlation_id, r.namespace, r.id AS tip
+      FROM continuum_runs r
+      WHERE r.continued_from_run_id IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM continuum_runs n WHERE n.continued_from_run_id = r.id
+        )
+      UNION
+      SELECT p.id, p.continued_from_run_id, p.correlation_id, p.namespace, n.tip
+      FROM continuum_runs p
+      JOIN lineage n ON p.id = n.continued_from_run_id
+        AND p.correlation_id = n.correlation_id AND p.namespace = n.namespace
+      WHERE p.state = 'completed'
+    ), owners AS (
+      SELECT id, namespace, tip, count(*) OVER (PARTITION BY id) AS tip_count
+      FROM lineage WHERE id <> tip
+    )
+    UPDATE continuum_runs AS child SET parent_run_id = owners.tip
+    FROM owners
+    WHERE child.parent_run_id = owners.id AND child.namespace = owners.namespace
+      AND owners.tip_count = 1
+    """
+  end
+
+  @doc false
   def identity_source(module_name) do
     """
     defmodule #{module_name} do
@@ -888,6 +915,10 @@ defmodule Mix.Tasks.Continuum.Gen.Migration do
           execute "UPDATE continuum_runs SET start_id = randomblob(16)"
           execute "ALTER TABLE continuum_activity_results ADD COLUMN task_id TEXT"
         end
+
+        # Older handoffs left completed children on predecessors. Follow
+        # recorded links within each namespace to a single surviving tip.
+    #{execute_source(child_handoffs_sql())}
       end
 
       def down do

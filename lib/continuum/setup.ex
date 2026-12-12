@@ -123,11 +123,11 @@ defmodule Continuum.Setup do
     opts =
       Keyword.take(config, [:activity_max_concurrency, :activity_executor, :workflow_modules])
 
-    Continuum.Config.validate_instance!(opts)
     expected = Journal.for_repo(repo)
 
     cond do
       options[:named] ->
+        Continuum.Config.validate_instance!(opts)
         []
 
       config[:repo] != repo or Journal.default() != expected ->
@@ -137,6 +137,9 @@ defmodule Continuum.Setup do
         ]
 
       true ->
+        # Build without registering or starting workers. This also checks the
+        # optional dependencies required by the configured activity executor.
+        Instance.new(opts)
         []
     end
   rescue

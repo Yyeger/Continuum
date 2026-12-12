@@ -237,7 +237,7 @@ defmodule Continuum.Runtime.Dispatcher do
 
       ids ->
         {"AND (cancel_requested_at IS NOT NULL OR (state = 'running' AND lease_owner IS NULL)
-              OR id NOT IN (SELECT value FROM json_each(?3)))", [Jason.encode!(ids)]}
+              OR id NOT IN (#{SQL.sqlite_ids_sql("?3")}))", [SQL.sqlite_json_ids(ids)]}
     end
   end
 

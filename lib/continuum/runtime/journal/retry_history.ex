@@ -3,7 +3,7 @@ defmodule Continuum.Runtime.Journal.RetryHistory do
 
   import Ecto.Query
 
-  alias Continuum.{DurableTerm, Snapshot}
+  alias Continuum.{ChildRef, DurableTerm, Snapshot}
   alias Continuum.Runtime.{Journal.Postgres, SQL}
   alias Continuum.Schema.{Event, Run}
 
@@ -19,6 +19,7 @@ defmodule Continuum.Runtime.Journal.RetryHistory do
          {:ok, prefix} <- retry_prefix(snapshot, task.seq),
          :ok <- complete_suffix(repo, run.id, prefix, failure_seq),
          {:ok, children} <- child_history(repo, run.id, prefix, failure_seq),
+         {:ok, children} <- add_inherited_children(run, children),
          :ok <- check_children(repo, run.id, children) do
       {:ok, if(prefix != snapshot, do: prefix)}
     end
@@ -165,6 +166,36 @@ defmodule Continuum.Runtime.Journal.RetryHistory do
     do: {:cont, {:ok, Map.put(children, id, status)}}
 
   defp track(_, _, _), do: {:halt, {:error, :invalid_child_history}}
+
+  # A continuation has no local start event for a ChildRef passed in its
+  # input. The predecessor may already be archived. A recorded await in
+  # this run still takes precedence over an inherited reference.
+  defp add_inherited_children(%{continued_from_run_id: nil}, children), do: {:ok, children}
+
+  defp add_inherited_children(run, children) do
+    case DurableTerm.decode(run.input) do
+      {:ok, input} -> {:ok, collect_refs(input, children)}
+      {:error, _} -> {:error, :incomplete_retry_history}
+    end
+  end
+
+  defp collect_refs(%ChildRef{child_run_id: id}, children),
+    do: Map.put_new(children, id, :started)
+
+  defp collect_refs([head | tail], children), do: collect_refs(tail, collect_refs(head, children))
+
+  defp collect_refs(term, children) when is_tuple(term),
+    do: Enum.reduce(Tuple.to_list(term), children, &collect_refs/2)
+
+  defp collect_refs(term, children) when is_map(term) do
+    :maps.fold(
+      fn key, value, acc -> collect_refs(value, collect_refs(key, acc)) end,
+      children,
+      term
+    )
+  end
+
+  defp collect_refs(_, children), do: children
 
   defp check_children(repo, parent_id, children) do
     pending = for {id, :started} <- children, into: MapSet.new(), do: id

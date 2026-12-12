@@ -56,5 +56,11 @@ the Postgres one resolves a tail `signal_awaited` by consuming a pending signal
 row inside a transaction. `Effect` tells them apart by journal module identity,
 so a distinct module is what closes those routes; a flag on `Postgres` would not.
 
+During read-only replay and named queries, Continuum rejects attempts to
+classify, dead-letter or retry activity tasks, repair runtime state or prune
+history. These checks also apply to calls from helper modules and older
+compiled workflows. Keep custom database writes and other external effects
+inside activities. Replay cannot sandbox arbitrary Elixir code.
+
 `Continuum.Replay.run/4` is the same kernel for a history you already hold, and
 `Continuum.Test.replay/4` delegates to it.

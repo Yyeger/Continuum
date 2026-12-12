@@ -240,7 +240,7 @@ defmodule Continuum.NamespacePreconditionTest do
     id = start_unleased()
 
     instance =
-      RacingRepo.after_read(2, fn ->
+      RacingRepo.after_read(1, fn ->
         replace_run(id)
         Postgres.complete!(Instance.default(), id, :private, nil)
       end)
@@ -253,6 +253,53 @@ defmodule Continuum.NamespacePreconditionTest do
              )
 
     refute_received {:run_finished, ^id, _, _}
+  end
+
+  test "await pins the first start even if a replacement uses the same namespace" do
+    for opts <- [[], [namespace: "tenant-a"]], stage <- [:target, 1] do
+      id = start_unleased()
+
+      instance =
+        RacingRepo.after_read(stage, fn ->
+          # Replace before the first poll or after the waiter read a pending
+          # row, with both completion messages queued for the same UUID.
+          Postgres.complete!(Instance.default(), id, :original, nil)
+          Repo.delete!(Repo.get!(Run, id))
+
+          :ok =
+            Postgres.start_run(Instance.default(), id, ApprovalFlow, %{}, namespace: "tenant-a")
+
+          :ok = Postgres.complete!(Instance.default(), id, :replacement, nil)
+        end)
+
+      assert {:error, :not_found} =
+               Continuum.await(id, 1_000, [instance: instance, journal: Postgres] ++ opts)
+
+      refute_received {:run_finished, ^id, _, _}
+      assert {:ok, %{result: :replacement}} = Continuum.await(id, 0, [journal: Postgres] ++ opts)
+    end
+  end
+
+  test "a replacement continuation cannot redirect an await after its terminal poll" do
+    id = start_unleased()
+    successor = Ecto.UUID.generate()
+    :ok = Postgres.complete!(Instance.default(), id, {:continued, :user_data}, nil)
+
+    instance =
+      RacingRepo.after_read(1, fn ->
+        Repo.delete!(Repo.get!(Run, id))
+        :ok = Postgres.start_run(Instance.default(), id, ApprovalFlow, %{}, namespace: "tenant-a")
+        event = %{type: :run_continued_as_new, seq: 0, next_run_id: successor}
+        ^id = Postgres.continue_as_new!(Instance.default(), id, successor, %{}, event, nil)
+        :ok = Postgres.complete!(Instance.default(), successor, :replacement, nil)
+      end)
+
+    assert {:error, :not_found} =
+             Continuum.await(id, 1_000,
+               instance: instance,
+               journal: Postgres,
+               namespace: "tenant-a"
+             )
   end
 
   defp start_unleased do

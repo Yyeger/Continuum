@@ -17,7 +17,7 @@ defmodule Continuum.ActivityOperations do
   import Ecto.Query
 
   alias Continuum.{Activity.Policy, DurableTerm}
-  alias Continuum.Runtime.{Instance, Journal.Postgres, Journal.RetryHistory, SQL}
+  alias Continuum.Runtime.{Context, Instance, Journal.Postgres, Journal.RetryHistory, SQL}
   alias Continuum.Schema.{ActivityAttempt, ActivityOperation, ActivityTask, Run}
 
   @type classification :: :retryable | :non_retryable
@@ -26,6 +26,11 @@ defmodule Continuum.ActivityOperations do
   @doc "Returns one activity task together with its full task lineage, attempts, and operator actions."
   @spec get(binary(), keyword()) :: {:ok, map()} | {:error, term()}
   def get(task_id, opts \\ []) when is_binary(task_id) do
+    Context.reject_read_only!(:get_activity)
+    do_get(task_id, opts)
+  end
+
+  defp do_get(task_id, opts) do
     with {:ok, instance} <- repo_instance(opts),
          %ActivityTask{} = task <- instance.repo.get(ActivityTask, task_id) do
       lineage_id = task.lineage_id || task.id
@@ -79,6 +84,11 @@ defmodule Continuum.ActivityOperations do
   @spec classify(binary(), classification() | binary(), keyword()) ::
           {:ok, map()} | {:error, term()}
   def classify(task_id, classification, opts \\ []) when is_binary(task_id) do
+    Context.reject_read_only!(:classify)
+    do_classify(task_id, classification, opts)
+  end
+
+  defp do_classify(task_id, classification, opts) do
     with {:ok, instance} <- repo_instance(opts),
          {:ok, classification} <- normalize_classification(classification),
          {:ok, operator, reason} <- audit_identity(opts),
@@ -106,6 +116,11 @@ defmodule Continuum.ActivityOperations do
   @doc "Moves a terminal discarded activity into the explicit dead-letter state. Dry-run by default."
   @spec dead_letter(binary(), keyword()) :: {:ok, map()} | {:error, term()}
   def dead_letter(task_id, opts \\ []) when is_binary(task_id) do
+    Context.reject_read_only!(:dead_letter)
+    do_dead_letter(task_id, opts)
+  end
+
+  defp do_dead_letter(task_id, opts) do
     with {:ok, instance} <- repo_instance(opts),
          {:ok, operator, reason} <- audit_identity(opts),
          %ActivityTask{} = task <- instance.repo.get(ActivityTask, task_id),
@@ -137,6 +152,11 @@ defmodule Continuum.ActivityOperations do
   """
   @spec retry(binary(), keyword()) :: {:ok, map()} | {:error, term()}
   def retry(task_id, opts \\ []) when is_binary(task_id) do
+    Context.reject_read_only!(:retry)
+    do_retry(task_id, opts)
+  end
+
+  defp do_retry(task_id, opts) do
     with {:ok, instance} <- repo_instance(opts),
          {:ok, operator, reason} <- audit_identity(opts),
          %ActivityTask{} = task <- instance.repo.get(ActivityTask, task_id),

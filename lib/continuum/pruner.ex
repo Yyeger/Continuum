@@ -74,11 +74,16 @@ defmodule Continuum.Pruner do
   attributed to the planned runs.
   """
   @spec execute(plan(), keyword()) :: {:ok, map()} | {:error, term()}
-  def execute(%{run_ids: []} = plan, _opts) do
+  def execute(plan, opts) do
+    Continuum.Runtime.Context.reject_read_only!(:prune)
+    do_execute(plan, opts)
+  end
+
+  defp do_execute(%{run_ids: []} = plan, _opts) do
     {:ok, Map.merge(plan, %{deleted_run_count: 0, deleted_idempotency_count: 0})}
   end
 
-  def execute(plan, opts) do
+  defp do_execute(plan, opts) do
     with {:ok, repo} <- fetch_repo(opts) do
       SQL.history_transaction(repo, fn -> execute_transaction!(repo, plan) end)
     end
@@ -137,8 +142,8 @@ defmodule Continuum.Pruner do
         WITH chain_stats AS (
           SELECT
             COALESCE(r.correlation_id, r.id) AS logical_id,
-            json_group_array(json_array(r.started_at, r.id)) AS members,
-            json_group_array(r.id) AS run_ids,
+            json_group_array(json_array(r.started_at, hex(r.id))) AS members,
+            json_group_array(hex(r.id)) AS run_ids,
             min(r.completed_at) AS oldest_completed_at,
             max(r.completed_at) AS newest_completed_at,
             min(r.state IN ('completed', 'failed', 'cancelled')) AS terminal,
@@ -160,7 +165,7 @@ defmodule Continuum.Pruner do
           AND NOT EXISTS (
             SELECT 1
             FROM continuum_runs child
-            WHERE child.parent_run_id IN (SELECT value FROM json_each(cs.run_ids))
+            WHERE child.parent_run_id IN (#{SQL.sqlite_ids_sql("cs.run_ids")})
           )
         ORDER BY cs.oldest_completed_at, cs.logical_id
         LIMIT ?3
@@ -173,7 +178,7 @@ defmodule Continuum.Pruner do
         members
         |> Jason.decode!()
         |> Enum.sort()
-        |> Enum.map(fn [_started_at, run_id] -> run_id end)
+        |> Enum.map(fn [_started_at, encoded] -> Base.decode16!(encoded) end)
 
       %{
         logical_id: logical_id,
@@ -236,7 +241,6 @@ defmodule Continuum.Pruner do
 
   defp execute_transaction!(repo, plan) do
     run_ids = plan.run_ids
-    lock_parents!(repo, run_ids)
     lock_chains!(repo, plan)
 
     if repo.exists?(from(r in Run, where: r.parent_run_id in ^run_ids)) do
@@ -259,9 +263,18 @@ defmodule Continuum.Pruner do
     })
   end
 
-  defp lock_chains!(repo, %{completed_before: %DateTime{} = cutoff} = plan) do
-    run_ids = plan.run_ids
-    planned = for chain <- plan.chains, id <- chain.run_ids, into: %{}, do: {id, chain.logical_id}
+  # Capture the relationships before waiting for the parents. A concurrent
+  # continuation can move even terminal children to a new parent while we
+  # wait. Never acquire that new lock out of order: retry with a fresh plan.
+  @doc false
+  def lock_runs!(repo, run_ids) do
+    parents =
+      from(r in Run, where: r.id in ^run_ids, select: {r.id, r.parent_run_id})
+      |> repo.all()
+      |> Map.new()
+
+    parent_ids = parents |> Map.values() |> Enum.reject(&is_nil/1) |> Enum.uniq()
+    lock_parents!(repo, parent_ids)
 
     locked =
       repo.all(
@@ -269,16 +282,36 @@ defmodule Continuum.Pruner do
           from(r in Run,
             where: r.id in ^run_ids,
             order_by: r.id,
-            select: map(r, [:id, :correlation_id, :state, :completed_at, :retention_until])
+            select:
+              map(r, [
+                :id,
+                :parent_run_id,
+                :correlation_id,
+                :state,
+                :completed_at,
+                :retention_until
+              ])
           ),
           repo
         )
       )
 
+    unless length(locked) == length(run_ids) and
+             Map.new(locked, &{&1.id, &1.parent_run_id}) == parents do
+      repo.rollback(:plan_changed)
+    end
+
+    locked
+  end
+
+  defp lock_chains!(repo, %{completed_before: %DateTime{} = cutoff} = plan) do
+    run_ids = plan.run_ids
+    planned = for chain <- plan.chains, id <- chain.run_ids, into: %{}, do: {id, chain.logical_id}
+    locked = lock_runs!(repo, run_ids)
     now = SQL.now(repo)
     members = Map.new(locked, &{&1.id, &1.correlation_id || &1.id})
 
-    unless members == planned and length(locked) == length(run_ids) and
+    unless members == planned and
              Enum.all?(locked, &still_prunable?(&1, cutoff, now)) do
       repo.rollback(:plan_changed)
     end
@@ -300,12 +333,11 @@ defmodule Continuum.Pruner do
 
   # Lock parents first in the same order as cancellation, then recheck in
   # a fresh statement so we also see any retry that committed while waiting.
-  @doc false
-  def lock_parents!(repo, run_ids) do
-    parent_ids = from(r in Run, where: r.id in ^run_ids, select: r.parent_run_id)
+  defp lock_parents!(_repo, []), do: :ok
 
+  defp lock_parents!(repo, parent_ids) do
     ids =
-      from(p in Run, where: p.id in subquery(parent_ids), order_by: p.id, select: p.id)
+      from(p in Run, where: p.id in ^parent_ids, order_by: p.id, select: p.id)
       |> SQL.for_update(repo)
       |> repo.all()
 
@@ -316,8 +348,8 @@ defmodule Continuum.Pruner do
             {"id = ANY($1::uuid[])", "now()", [Enum.map(ids, &Ecto.UUID.dump!/1)]}
 
           :sqlite ->
-            {"id IN (SELECT value FROM json_each($1))", "$2",
-             [Jason.encode!(ids), SQL.timestamp(repo, SQL.utc_now())]}
+            {"id IN (#{SQL.sqlite_ids_sql("$1")})", "$2",
+             [SQL.sqlite_json_ids(ids), SQL.timestamp(repo, SQL.utc_now())]}
         end
 
       sql = "SELECT 1 FROM (#{protected_parents_sql(now_sql)}) parents WHERE #{filter} LIMIT 1"

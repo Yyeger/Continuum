@@ -60,7 +60,10 @@ defmodule Continuum.ActivityStubTest do
       Test.start_synchronous(Checkout, %{id: "o-2"},
         activities: %{
           {Payments, :charge} => {:ok, "ch_o-2"},
-          {Payments, :refund} => fn id -> send(refunded, {:refunded, id}) && :refunded end,
+          {Payments, :refund} => fn id ->
+            send(refunded, {:refunded, id})
+            :refunded
+          end,
           {Shipping, :book} => {:error, :out_of_stock}
         }
       )

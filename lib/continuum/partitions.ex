@@ -95,6 +95,7 @@ defmodule Continuum.Partitions do
   """
   @spec ensure(keyword()) :: {:ok, summary()} | {:error, term()}
   def ensure(opts \\ []) do
+    Continuum.Runtime.Context.reject_read_only!(:ensure_partitions)
     started_at = System.monotonic_time(:millisecond)
 
     try do

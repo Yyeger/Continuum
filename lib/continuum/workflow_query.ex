@@ -34,14 +34,14 @@ defmodule Continuum.WorkflowQuery do
   defp default_journal(instance), do: Journal.for_repo(instance.repo)
 
   defp answer(instance, journal, id, name, namespace, opts) do
-    with {:ok, module, input, state, snapshot, events} <-
+    with {:ok, run_id, module, input, state, snapshot, events} <-
            load(instance, journal, id, namespace, opts) do
       # Pass only the read-only replay options. Neither the journal nor an
       # alternative entrypoint is under the caller's control.
       module
       |> Replay.run(input, events,
         instance: instance,
-        run_id: id,
+        run_id: run_id,
         query_name: name,
         query_state: state,
         snapshot: snapshot,
@@ -86,7 +86,7 @@ defmodule Continuum.WorkflowQuery do
            ),
          {:ok, %{entrypoint: entry}} <- VersionRegistry.resolve(run.workflow, run.version_hash),
          {:ok, {snapshot, events}} <- BoundedHistory.load(instance, id, entry, opts) do
-      {:ok, entry, DurableTerm.decode!(run.input), run.state, snapshot, events}
+      {:ok, run.id, entry, DurableTerm.decode!(run.input), run.state, snapshot, events}
     else
       :error -> {:error, :not_found}
       {:error, {:run_not_found, _}} -> {:error, :not_found}
@@ -126,7 +126,7 @@ defmodule Continuum.WorkflowQuery do
 
       true ->
         with :ok <- BoundedHistory.check_sequence(snapshot, events) do
-          {:ok, run.workflow, run.input, run.state, snapshot, events}
+          {:ok, run.run_id, run.workflow, run.input, run.state, snapshot, events}
         end
     end
   end

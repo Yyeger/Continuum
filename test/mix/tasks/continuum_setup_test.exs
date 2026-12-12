@@ -89,6 +89,47 @@ defmodule Mix.Tasks.Continuum.SetupTest do
              Enum.filter(Continuum.Setup.check(Repo), &String.starts_with?(&1, "Missing"))
   end
 
+  @tag :sqlite
+  test "doctor reports the same missing optional Oban dependency as runtime startup" do
+    # Check a consumer without Oban in a separate VM, leaving this VM's code path intact.
+    oban_path = Application.app_dir(:oban, "ebin")
+
+    paths =
+      :code.get_path()
+      |> Enum.map(&Path.expand(to_string(&1)))
+      |> List.delete(oban_path)
+      |> Enum.flat_map(&["-pa", &1])
+
+    script = """
+    false = Code.ensure_loaded?(Oban)
+    Mix.start()
+    {:ok, _} = Application.ensure_all_started(:ecto_sqlite3)
+    repo = Continuum.Test.SQLiteRepo
+    Application.put_env(:continuum, :repo, repo)
+    Application.put_env(:continuum, :journal, Continuum.Runtime.Journal.SQLite)
+    Application.put_env(:continuum, :activity_executor, {:oban, queue: :test})
+    {:ok, _} = repo.start_link(database: ":memory:", pool_size: 1)
+    Continuum.Test.SQLiteCase.migrate!(repo, log: false)
+
+    [issue] = Continuum.Setup.check(repo)
+    true = String.contains?(issue, "requires adding :oban")
+    [] = Continuum.Setup.check(repo, named: true)
+    try do
+      Continuum.children()
+      raise "startup should have rejected the missing executor"
+    rescue
+      error in ArgumentError -> ^issue = Exception.message(error)
+    end
+    """
+
+    {output, status} =
+      System.cmd(System.find_executable("elixir"), paths ++ ["-e", script],
+        stderr_to_stdout: true
+      )
+
+    assert status == 0, output
+  end
+
   test "doctor rejects a missing default repo even with an explicit database" do
     old = Application.fetch_env!(:continuum, :repo)
     on_exit(fn -> Application.put_env(:continuum, :repo, old) end)

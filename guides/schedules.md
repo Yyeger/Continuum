@@ -133,6 +133,10 @@ and cadence. The migration adds the cron expression, time zone and generation
 error to each definition. Workflow journals and snapshots remain unchanged.
 
 **From the v0.11.0 schema**, add run and activity result identities.
+The migration moves completed children from earlier
+parent runs to the current successor when the recorded continuation links
+lead to a single tip in the same namespace. It leaves ambiguous or broken
+links unchanged.
 
 ```bash
 mix continuum.gen.migration --from 0.11.0 --repo MyApp.Repo
@@ -144,9 +148,16 @@ The migration assigns a fresh identity to each existing run. Allow time for
 the database to write the run table. New cached activity results record
 their originating task ID. Existing results keep their previous ownership
 checks because the migration cannot reliably reconstruct that ID.
-If an older SQLite application supplied raw 16-byte UUIDs, check for
-collisions with textual IDs before reusing them. The migration leaves
-existing identifiers unchanged.
+
+If you already applied an unreleased version of this migration that only
+added the identity columns, copy the `WITH RECURSIVE lineage` statement
+from the updated generator into a separate migration. Run it with workers
+stopped. The statement can safely run again on repaired links.
+
+The migration keeps existing SQLite identifiers unchanged. If an older
+application supplied raw 16-byte UUIDs, the runner uses those exact bytes
+for pending schedules and for recovery. When a raw ID and its textual
+spelling both exist, use each record's original ID to address it.
 
 **Upgrade all schedule runners before creating cron definitions.** Older
 runners read only the legacy interval column and would treat a calendar rule

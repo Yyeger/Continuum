@@ -369,6 +369,10 @@ defmodule Continuum do
   Block until the run completes. Test/synchronous use only. Pass
   `namespace: expected_namespace` to reject a mismatched run as not found.
 
+  A durable wait follows recorded continuations. If the run disappears
+  during the wait, it returns `{:error, :not_found}` even when another
+  workflow has already started with the same ID and namespace.
+
   Failed workflows return a `%Continuum.RunFailure{}` in the result map's
   `:error` field. Diagnostic stacktraces are intentionally omitted; use
   `get_run/2` to inspect the separate `:error_stacktrace` field.

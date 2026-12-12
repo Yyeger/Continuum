@@ -18,6 +18,7 @@ defmodule Continuum.ReplayTest do
   test "read-only replay rejects live API calls even when the compiler never saw them" do
     opts = [instance: :unregistered]
     now = DateTime.utc_now()
+    instance = Continuum.Runtime.Instance.default()
 
     for call <- [
           {Continuum, :children, [[name: :unregistered]]},
@@ -32,6 +33,17 @@ defmodule Continuum.ReplayTest do
           {Continuum.Schedules, :cancel, ["id", opts]},
           {Continuum.Schedules, :pause_recurring, ["id", opts]},
           {Continuum.Schedules, :backfill, ["id", now, now, opts]},
+          {Continuum.ActivityOperations, :get, ["id", opts]},
+          {Continuum.ActivityOperations, :classify, ["id", :retryable, opts]},
+          {Continuum.ActivityOperations, :dead_letter, ["id", opts]},
+          {Continuum.ActivityOperations, :retry, ["id", opts]},
+          {Continuum.Health, :repair, [:wake, "id", opts]},
+          {Continuum.Observer, :repair_health, [:wake, "id", opts]},
+          {Continuum.Pruner, :execute, [%{run_ids: []}, opts]},
+          {Continuum.Partitions, :ensure, [opts]},
+          {Continuum.VersionRegistry, :ensure_registered, [LegacyCaller, instance]},
+          {Continuum.VersionRegistry, :resolve, [LegacyCaller, "hash", instance]},
+          {Continuum.VersionRegistry, :upsert_instance, [instance, []]},
           {Continuum.Replay, :run, [LegacyCaller, nil, [], [journal: InMemory]]}
         ] do
       assert {:error, {:error, %Continuum.ReadOnlyJournalError{run_id: "outer"}, _}} =

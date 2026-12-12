@@ -43,6 +43,8 @@ defmodule Continuum.Multi do
           Ecto.Multi.t()
   def enqueue(multi, name, workflow, input, opts \\ []) do
     Ecto.Multi.run(multi, name, fn repo, changes ->
+      Continuum.Runtime.Context.reject_read_only!(:enqueue)
+
       opts =
         opts
         |> resolve(changes)

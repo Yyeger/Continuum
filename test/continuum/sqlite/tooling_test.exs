@@ -65,6 +65,15 @@ defmodule Continuum.SQLite.ToolingTest do
     end
   end
 
+  defmodule IdentityFlow do
+    use Continuum.Workflow
+
+    def run(input) do
+      set_query(:input, input)
+      {input, await(signal(:go))}
+    end
+  end
+
   defmodule LoopFlow do
     use Continuum.Workflow, version: 1, retention: {:milliseconds, 1}
 
@@ -101,6 +110,109 @@ defmodule Continuum.SQLite.ToolingTest do
     })
 
     %{name: name, opts: [instance: name]}
+  end
+
+  describe "raw UUIDs from older SQLite installations" do
+    # Contains invalid UTF-8 and NUL, both significant for JSON batch queries.
+    @text "550e8400-e29b-41d4-a716-446655440000"
+    @raw Ecto.UUID.dump!(@text)
+
+    test "dispatch, heartbeat, lookup and pruning keep the original bytes", %{opts: opts} do
+      alias Continuum.Runtime.{Lease, Recovery, SignalRouter}
+
+      instance = Instance.lookup(opts[:instance])
+      old = Ecto.UUID.generate()
+      :ok = SQLite.start_run(instance, old, IdentityFlow, :old, namespace: "old")
+
+      SQLiteRepo.update_all(from(r in Run, where: r.id == ^old),
+        set: [id: @raw, correlation_id: @raw]
+      )
+
+      other = [namespace: "new"] ++ opts
+      assert {:ok, @text} = Continuum.start(IdentityFlow, :new, [run_id: @text] ++ other)
+      assert {:ok, 1} = Dispatcher.dispatch_once(opts)
+      :ok = Test.drive_until_state(@raw, [:suspended], opts)
+      :ok = Test.drive_until_state(@text, [:suspended], opts)
+      assert [{_, _}] = Registry.lookup(instance.registry, @raw)
+      row = SQLiteRepo.get!(Run, @raw)
+      lease = {@raw, %{owner: row.lease_owner, token: row.lease_token}}
+      assert {:ok, %{@raw => :ok}} = Lease.renew_batch([lease], repo: SQLiteRepo)
+      assert {:ok, %{runs: 0}} = Recovery.recover_once(opts)
+      assert :ok = SignalRouter.catch_up_once(opts)
+      assert {:ok, 0} = Dispatcher.dispatch_once(opts)
+
+      assert {:ok, :old} = Continuum.query(@raw, :input, opts)
+      assert {:ok, :new} = Continuum.query(@text, :input, opts)
+      assert {:error, :not_found} = Continuum.get_run(@raw, other)
+      assert {:error, :not_found} = Continuum.signal(@raw, :go, :wrong, other)
+      assert {:error, :not_found} = Continuum.cancel(@raw, other)
+      assert :ok = Continuum.signal(@raw, :go, :right, opts)
+      assert {:ok, %{run_id: @raw, result: {:old, :right}}} = Continuum.await(@raw, 5_000, opts)
+      assert {:ok, %{state: :suspended}} = Continuum.get_run(@text, opts)
+
+      SQLiteRepo.update_all(from(r in Run, where: r.id == ^@raw),
+        set: [retention_until: DateTime.add(DateTime.utc_now(), -1)]
+      )
+
+      assert {:ok, %{run_ids: [@raw]} = plan} = Continuum.Pruner.plan(repo: SQLiteRepo)
+      assert {:ok, %{deleted_run_count: 1}} = Continuum.Pruner.execute(plan, repo: SQLiteRepo)
+      assert :ok = Continuum.cancel(@text, other)
+    end
+
+    test "a preallocated binary ID remains bound to its schedule claim", %{opts: opts} do
+      alias Continuum.Schedules
+      alias Continuum.Schema.Schedule
+      due = DateTime.add(DateTime.utc_now(), -1)
+      {:ok, old} = Continuum.schedule_at(EchoFlow, :old, due, opts)
+
+      SQLiteRepo.update_all(from(s in Schedule, where: s.id == ^old),
+        set: [id: @raw, run_id: @raw]
+      )
+
+      {:ok, @text} =
+        Continuum.schedule_at(EchoFlow, :new, due, [id: @text, run_id: @text] ++ opts)
+
+      assert :ok = Schedules.cancel(@text, opts)
+      assert {:ok, 1} = Continuum.Runtime.ScheduleRunner.dispatch_once(opts)
+      assert {:ok, %{state: :started, run_id: @raw}} = Schedules.get(@raw, opts)
+      assert {:ok, %{state: :cancelled}} = Schedules.get(@text, opts)
+      assert {:ok, %{run_id: @raw, result: :old}} = Continuum.await(@raw, 5_000, opts)
+      refute SQLiteRepo.get(Run, @text)
+    end
+
+    test "fresh binary inputs still refer to the returned text ID", %{opts: opts} do
+      assert {:ok, @text} = Continuum.start(IdentityFlow, :new, [run_id: @raw] ++ opts)
+      :ok = Test.drive_until_state(@text, [:suspended], opts)
+      assert :ok = Continuum.set_attributes(@raw, %{key: :value}, opts)
+
+      assert {:ok, %{run_id: @text, attributes: %{"key" => "value"}}} =
+               Continuum.get_run(@raw, opts)
+
+      assert {:ok, :new} = Continuum.query(@raw, :input, opts)
+      assert :ok = Continuum.cancel(@raw, opts)
+      assert {:error, %{run_id: @text, state: :cancelled}} = Continuum.await(@raw, 5_000, opts)
+    end
+
+    test "recurring operations use the exact legacy definition", %{opts: opts} do
+      alias Continuum.Schedules
+      alias Continuum.Schema.RecurringSchedule
+
+      at = DateTime.add(DateTime.utc_now(), -60)
+      settings = [starts_at: at, overlap: :allow, missed: :skip] ++ opts
+      {:ok, id} = Continuum.schedule_every(EchoFlow, :old, 60_000, settings)
+      SQLiteRepo.update_all(from(s in RecurringSchedule, where: s.id == ^id), set: [id: @raw])
+      {:ok, @text} = Continuum.schedule_every(EchoFlow, :new, 60_000, [id: @text] ++ settings)
+      assert :ok = Schedules.pause_recurring(@raw, opts)
+      assert {:ok, %{state: "paused"}} = Schedules.get_recurring(@raw, opts)
+      assert {:ok, %{state: "active"}} = Schedules.get_recurring(@text, opts)
+      slot = DateTime.add(at, -60)
+      assert {:ok, _} = Schedules.backfill(@raw, slot, slot, [execute: true] ++ opts)
+
+      assert {:ok, %{entries: [%{recurring_schedule_id: @raw}]}} =
+               Schedules.list_occurrences(@raw, opts)
+
+      assert {:ok, %{entries: []}} = Schedules.list_occurrences(@text, opts)
+    end
   end
 
   describe "Continuum.Test" do

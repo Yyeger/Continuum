@@ -101,7 +101,7 @@ defmodule Continuum.Runtime.Recovery do
       case Instance.local_run_ids(instance, @max_local_exclusions) do
         [] -> {"", []}
         :too_many -> {"", []}
-        ids -> {"AND id NOT IN (SELECT value FROM json_each(?2))", [Jason.encode!(ids)]}
+        ids -> {"AND id NOT IN (#{SQL.sqlite_ids_sql("?2")})", [SQL.sqlite_json_ids(ids)]}
       end
 
     sql = """

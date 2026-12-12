@@ -22,7 +22,7 @@ defmodule Continuum.RecurringSchedules.Backfill do
           {:error, :invalid_execute}
 
         true ->
-          id = SQL.normalize_id(instance.repo, id)
+          id = SQL.normalize_id(instance.repo, id, RecurringSchedule)
           backfill(instance.repo, where(query, [s], s.id == ^id), from_at, until_at, execute)
       end
     end

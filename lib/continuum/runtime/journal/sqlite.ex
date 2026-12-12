@@ -73,7 +73,7 @@ defmodule Continuum.Runtime.Journal.SQLite do
   defdelegate resolve_chain_tip(instance, run_id), to: Postgres
 
   @doc false
-  defdelegate signal_target(instance, run_id, namespace), to: Postgres
+  defdelegate resolve_target(instance, run_id, namespace, expected_start_id \\ nil), to: Postgres
 
   defdelegate continue_as_new!(instance, run_id, next_run_id, next_input, event, lease_token),
     to: Postgres
@@ -144,6 +144,9 @@ defmodule Continuum.Runtime.Journal.SQLite do
 
   @doc false
   defdelegate get_run(instance, run_id, namespace), to: Postgres
+
+  @doc false
+  defdelegate get_run(instance, run_id, namespace, start_id), to: Postgres
 
   @doc false
   defdelegate get_run_metadata(instance, run_id, namespace), to: Postgres

@@ -111,6 +111,11 @@ defmodule Continuum.Health do
   @spec repair(repair_action() | binary(), binary(), keyword()) ::
           {:ok, map()} | {:error, term()}
   def repair(action, subject_id, opts \\ []) when is_binary(subject_id) do
+    Continuum.Runtime.Context.reject_read_only!(:repair)
+    do_repair(action, subject_id, opts)
+  end
+
+  defp do_repair(action, subject_id, opts) do
     with {:ok, instance} <- repo_instance(opts),
          {:ok, action} <- normalize_action(action) do
       execute? = Keyword.get(opts, :execute, false)

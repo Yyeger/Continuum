@@ -64,6 +64,65 @@ defmodule Continuum.Cluster.RetentionRaceTest do
     refute Repo.get_by(Snapshot, run_id: id)
   end
 
+  test "pruning rechecks a completed child's parent after waiting for a handoff" do
+    instance = Instance.default()
+    parent = Ecto.UUID.generate()
+    child = Ecto.UUID.generate()
+    successor = Ecto.UUID.generate()
+    :ok = Journal.Postgres.start_run(instance, parent, Value, :parent)
+
+    :ok =
+      Journal.Postgres.start_child!(
+        instance,
+        parent,
+        %{
+          child_run_id: child,
+          input: :done,
+          workflow: Value,
+          parent_command_id: "child",
+          trace_context: nil,
+          started_event: %{type: :child_started, seq: 0, child_run_id: child}
+        },
+        nil
+      )
+
+    :ok = Journal.Postgres.complete!(instance, child, :done, nil)
+    :ok = Journal.Postgres.fail!(instance, parent, :failed, nil)
+    past = DateTime.add(DateTime.utc_now(), -2, :day)
+    Repo.update_all(Run, set: [completed_at: past, retention_until: past])
+    assert {:ok, %{run_ids: [^child]} = plan} = Pruner.plan(repo: Repo)
+
+    # Model the parent reopening on retry. Hold the actual continuation
+    # open until the pruner has read the old link and blocked on the parent.
+    Repo.update_all(from(r in Run, where: r.id == ^parent),
+      set: [state: "running", completed_at: nil, retention_until: nil]
+    )
+
+    {:ok, prune} =
+      Repo.transaction(fn ->
+        [[pid]] = Repo.query!("SELECT pg_backend_pid()").rows
+        event = %{type: :run_continued_as_new, seq: 1, next_run_id: successor}
+
+        ^parent =
+          Journal.Postgres.continue_as_new!(instance, parent, successor, child, event, nil)
+
+        prune = Task.async(fn -> Pruner.execute(plan, repo: Repo) end)
+
+        wait_until(fn ->
+          Repo.query!(
+            "SELECT 1 FROM pg_locks WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid))",
+            [pid]
+          ).rows != []
+        end)
+
+        prune
+      end)
+
+    assert {:error, :plan_changed} = Task.await(prune)
+    assert Repo.get!(Run, successor).state == "running"
+    assert Repo.get!(Run, child).parent_run_id == successor
+  end
+
   test "archival refuses a pinned transaction without rolling back its caller" do
     {:ok, id} = Continuum.Test.start_postgres(Value, :continue)
     assert {:ok, %{result: :next}} = Continuum.Test.drive(id)

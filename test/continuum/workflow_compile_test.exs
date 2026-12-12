@@ -169,6 +169,15 @@ defmodule Continuum.WorkflowCompileTest do
             "import Continuum, only: [drain: 0]\n(&drain/0).()",
             "import Continuum.Schedules, only: [pause_recurring: 1]\npause_recurring(1)",
             "import Continuum.Query, only: [list: 0]\nlist()",
+            "import Continuum.ActivityOperations, only: [classify: 3]\nclassify(\"id\", :retryable, [])",
+            ~s|Continuum.ActivityOperations.dead_letter("id")|,
+            ~s|Continuum.ActivityOperations.retry("id")|,
+            ~s|Continuum.Health.repair(:wake, "id")|,
+            ~s|Continuum.Observer.repair_health(:wake, "id")|,
+            "Continuum.Pruner.execute(%{}, [])",
+            "Continuum.Partitions.ensure()",
+            "Continuum.VersionRegistry.ensure_registered(MyFlow)",
+            "Continuum.Multi.enqueue(Ecto.Multi.new(), :flow, MyFlow, nil)",
             ~s|Continuum.get_run("id")|
           ] do
         assert_raise CompileError, ~r/Determinism violation/, fn ->

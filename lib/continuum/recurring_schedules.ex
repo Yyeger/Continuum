@@ -59,7 +59,12 @@ defmodule Continuum.RecurringSchedules do
          :ok <- DurableTerm.validate(input, :schedule_input),
          {:ok, metadata} <- Continuum.VersionRegistry.ensure_registered(workflow, instance),
          {:ok, attributes} <- attributes(Keyword.get(opts, :attributes, %{})) do
-      id = SQL.normalize_id(instance.repo, Keyword.get_lazy(opts, :id, &Ecto.UUID.generate/0))
+      id =
+        SQL.normalize_id(
+          instance.repo,
+          Keyword.get_lazy(opts, :id, &Ecto.UUID.generate/0),
+          RecurringSchedule
+        )
 
       changeset =
         %RecurringSchedule{}
@@ -89,7 +94,7 @@ defmodule Continuum.RecurringSchedules do
   def get(id, opts \\ []) do
     with {:ok, instance} <- repo_instance(opts),
          {:ok, query} <- NamespacePrecondition.scope(RecurringSchedule, opts) do
-      case instance.repo.get(query, SQL.normalize_id(instance.repo, id)) do
+      case instance.repo.get(query, SQL.normalize_id(instance.repo, id, RecurringSchedule)) do
         nil -> {:error, :not_found}
         row -> {:ok, decode(row)}
       end
@@ -108,7 +113,7 @@ defmodule Continuum.RecurringSchedules do
   def set_state(id, state, opts) when state in [:active, :paused] do
     with {:ok, instance} <- repo_instance(opts),
          {:ok, query} <- NamespacePrecondition.scope(RecurringSchedule, opts) do
-      id = SQL.normalize_id(instance.repo, id)
+      id = SQL.normalize_id(instance.repo, id, RecurringSchedule)
 
       case instance.repo.update_all(where(query, [s], s.id == ^id),
              set: [state: Atom.to_string(state)]
@@ -123,7 +128,7 @@ defmodule Continuum.RecurringSchedules do
   def occurrences(id, opts \\ []) do
     with {:ok, instance} <- repo_instance(opts),
          {:ok, query} <- NamespacePrecondition.scope(Schedule, opts) do
-      id = SQL.normalize_id(instance.repo, id)
+      id = SQL.normalize_id(instance.repo, id, RecurringSchedule)
 
       page(
         instance.repo,
@@ -360,7 +365,9 @@ defmodule Continuum.RecurringSchedules do
     if not is_integer(limit) or limit not in 1..100,
       do: raise(ArgumentError, "limit must be 1–100")
 
-    cursor = SQL.normalize_id(repo, opts[:cursor])
+    # A cursor is the exact ID returned by the preceding page, even if the
+    # row no longer exists when the next page is loaded.
+    cursor = if SQL.sqlite?(repo), do: opts[:cursor], else: SQL.normalize_id(repo, opts[:cursor])
     query = if cursor, do: where(query, [s], s.id > ^cursor), else: query
     rows = repo.all(from(s in query, order_by: [asc: s.id], limit: ^(limit + 1)))
     entries = Enum.take(rows, limit)

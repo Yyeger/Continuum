@@ -252,25 +252,55 @@ defmodule Continuum.Runtime.SQL do
     if sqlite?(repo), do: column, else: column <> "::text"
   end
 
-  # SQLite stores a supplied UUID as case-sensitive TEXT. Validate its
-  # spelling without rewriting the identifier or redirecting it to a
-  # different row. Raw 16-byte UUIDs still need Ecto's textual encoding.
+  # SQLite stores IDs as case-sensitive TEXT. Older releases also accepted
+  # the 16 raw bytes as the stored value. Prefer an existing exact ID even if
+  # a textual spelling coexists in another namespace. Check before scoping.
   @doc false
-  def cast_run_id(repo, id) do
+  def cast_run_id(repo, id), do: cast_id(repo, id, Continuum.Schema.Run)
+
+  defp cast_id(repo, id, schema) do
     with {:ok, canonical} <- Ecto.UUID.cast(id) do
-      if byte_size(id) == 36 and sqlite?(repo), do: {:ok, id}, else: {:ok, canonical}
+      if sqlite?(repo) and (byte_size(id) == 36 or legacy_id?(repo, schema, id)),
+        do: {:ok, id},
+        else: {:ok, canonical}
     end
   end
+
+  # A root can be archived while its successor or ingress reservation
+  # survives. A schedule can own the address before a run even exists.
+  defp legacy_id?(repo, Continuum.Schema.Run, id) do
+    sql = """
+    SELECT EXISTS (SELECT 1 FROM continuum_runs
+                   WHERE id = ?1 OR correlation_id = ?1 OR continued_from_run_id = ?1
+                         OR parent_run_id = ?1)
+        OR EXISTS (SELECT 1 FROM continuum_run_ingress_keys WHERE run_id = ?1)
+        OR EXISTS (SELECT 1 FROM continuum_activity_results WHERE run_id = ?1)
+        OR EXISTS (SELECT 1 FROM continuum_schedules WHERE run_id = ?1)
+    """
+
+    repo.query!(sql, [id]).rows == [[1]]
+  end
+
+  defp legacy_id?(repo, schema, id),
+    do: repo.exists?(Ecto.Query.from(row in schema, where: row.id == ^id))
 
   # Use the same ID for the registry, ingress reservations and persisted
   # rows. Leave non-UUID validation to the existing journal or adapter.
   @doc false
-  def normalize_id(repo, id) do
-    case cast_run_id(repo, id) do
+  def normalize_id(repo, id, schema \\ Continuum.Schema.Run) do
+    case cast_id(repo, id, schema) do
       {:ok, canonical} -> canonical
       :error -> id
     end
   end
+
+  # SQLite JSON arrays require valid UTF-8. Round-trip arbitrary stored ID
+  # bytes through hex, decoding on the parameter side to keep index lookups.
+  @doc false
+  def sqlite_json_ids(ids), do: Jason.encode!(Enum.map(ids, &Base.encode16/1))
+
+  @doc false
+  def sqlite_ids_sql(param), do: "SELECT CAST(unhex(value) AS TEXT) FROM json_each(#{param})"
 
   @doc """
   Encode a run id for a raw query parameter.

@@ -110,6 +110,7 @@ defmodule Continuum.Query do
           {:ok, Continuum.Run.t()} | {:error, :not_found | term()}
   def get_run(run_id, opts \\ []) do
     with {:ok, instance} <- repo_instance(opts) do
+      run_id = SQL.normalize_id(instance.repo, run_id)
       query = from(r in Run, where: r.id == ^run_id)
 
       with {:ok, query} <- NamespacePrecondition.scope(query, opts),
@@ -135,6 +136,8 @@ defmodule Continuum.Query do
     with {:ok, instance} <- repo_instance(opts),
          {:ok, attributes} <- normalize_attributes(attributes),
          {:ok, namespace} <- NamespacePrecondition.from_options(opts) do
+      run_id = SQL.normalize_id(instance.repo, run_id)
+
       case SQL.dialect(instance.repo) do
         :postgres -> set_attributes_postgres(instance, run_id, attributes, namespace)
         :sqlite -> set_attributes_sqlite(instance, run_id, attributes, namespace)

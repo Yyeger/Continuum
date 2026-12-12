@@ -50,7 +50,7 @@ defmodule Continuum.ChainSafetyTest do
   defmodule Handoff do
     use Continuum.Workflow
 
-    def run({:next, child}) do
+    def run({:next, %Continuum.ChildRef{} = child}) do
       await(signal(:collect))
       await_child(child)
     end
@@ -132,6 +132,22 @@ defmodule Continuum.ChainSafetyTest do
     end
 
     def run(:second), do: await(signal(:done))
+  end
+
+  defmodule RetryHandoff do
+    use Continuum.Workflow
+
+    def run({:next, %{children: [ref]}, mode}) do
+      if mode == :consumed, do: await_child(ref)
+      :ok = activity(Dependency.run(mode))
+      await_child(ref)
+    end
+
+    def run(mode) do
+      ref = start_child(Echo, :value)
+      await(signal(:ready))
+      continue_as_new({:next, %{children: [ref]}, mode})
+    end
   end
 
   setup %{repo: repo} do
@@ -458,6 +474,26 @@ defmodule Continuum.ChainSafetyTest do
     end
   end
 
+  test "the upgrade transfers legacy completed children before pruning and awaiting",
+       %{repo: repo, opts: opts} = ctx do
+    {parent, child} = waiting_parent(ctx, {:next, :value}, Handoff)
+    :ok = Continuum.signal(parent, :advance, true, opts)
+    :ok = Test.drive_until_state(parent, [:completed], opts)
+    next = successor(repo, parent)
+    :ok = Test.drive_until_state(next, [:suspended], opts)
+
+    # Older versions left the completed child chain on its original parent.
+    chain = from(r in Run, where: r.correlation_id == ^child)
+    assert {2, _} = repo.update_all(chain, set: [parent_run_id: parent])
+    repo.query!(Mix.Tasks.Continuum.Gen.Migration.child_handoffs_sql())
+    assert [^next, ^next] = repo.all(from(r in chain, select: r.parent_run_id))
+
+    expire(repo, child)
+    assert {:ok, %{run_ids: []}} = Pruner.plan(repo: repo)
+    :ok = Continuum.signal(parent, :collect, true, opts)
+    assert {:ok, %{run_id: ^next, result: :value}} = Test.drive(parent, opts)
+  end
+
   test "a parent reactivated after planning protects its child", %{repo: repo} = ctx do
     {parent, child} = waiting_parent(ctx, :value)
     expire(repo, child)
@@ -544,6 +580,37 @@ defmodule Continuum.ChainSafetyTest do
              ActivityOperations.retry(task.id, [execute: true] ++ retry_opts)
 
     assert {:ok, %{result: {:received, :consumed}}} = Test.drive(parent, opts)
+  end
+
+  test "an inherited child reference blocks retry after the child and predecessor are gone",
+       %{repo: repo, opts: opts} = ctx do
+    {parent, child, task, retry_opts} = failed_handoff(ctx, :unconsumed)
+    assert {:ok, %{status: :planned}} = ActivityOperations.retry(task.id, retry_opts)
+    prune_child(repo, parent, child)
+
+    assert {:error, :missing_child_history} = ActivityOperations.retry(task.id, retry_opts)
+    instance = Instance.lookup(opts[:instance])
+    policy = Continuum.Activity.Policy.normalize!(retry: [max_attempts: 1])
+
+    assert {:error, :missing_child_history} =
+             Postgres.retry_discarded_activity!(instance, task.id, policy, "test", "recovered")
+
+    assert repo.get!(Run, parent).state == "failed"
+    assert repo.aggregate(ActivityTask, :count) == 1
+    refute repo.exists?(ActivityOperation)
+  end
+
+  test "a recorded outcome overrides an inherited child reference after pruning",
+       %{repo: repo, opts: opts} = ctx do
+    {parent, child, task, retry_opts} = failed_handoff(ctx, :consumed)
+    compact_parent(ctx, task, :prefix)
+    prune_child(repo, parent, child)
+    Agent.update(Dependency, fn _ -> false end)
+
+    assert {:ok, %{status: :executed}} =
+             ActivityOperations.retry(task.id, [execute: true] ++ retry_opts)
+
+    assert {:ok, %{result: :value}} = Test.drive(parent, opts)
   end
 
   test "a child start retained only in a snapshot protects both retry paths",
@@ -719,6 +786,19 @@ defmodule Continuum.ChainSafetyTest do
     task = repo.one!(from(t in ActivityTask, where: t.run_id == ^parent))
     retry_opts = [operator: "test", reason: "dependency recovered"] ++ opts
     {parent, child, task, retry_opts}
+  end
+
+  defp failed_handoff(%{repo: repo, opts: opts} = ctx, mode) do
+    start_failing_dependency()
+    {root, child} = waiting_parent(ctx, mode, RetryHandoff)
+    :ok = Continuum.signal(root, :ready, :go, opts)
+    assert {:error, %{state: :failed}} = Test.drive(root, opts)
+    parent = successor(repo, root)
+    expire(repo, root)
+    archive(repo)
+    refute repo.get(Run, root)
+    task = repo.get_by!(ActivityTask, run_id: parent)
+    {parent, child, task, [operator: "test", reason: "dependency recovered"] ++ opts}
   end
 
   defp prune_child(repo, parent, child) do

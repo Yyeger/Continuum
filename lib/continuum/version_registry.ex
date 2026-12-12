@@ -13,7 +13,7 @@ defmodule Continuum.VersionRegistry do
   import Ecto.Query
   require Logger
 
-  alias Continuum.Runtime.Instance
+  alias Continuum.Runtime.{Context, Instance}
   alias Continuum.Schema.{Run, WorkflowVersion}
   alias Continuum.Telemetry
 
@@ -112,6 +112,8 @@ defmodule Continuum.VersionRegistry do
   """
   @spec ensure_registered(module()) :: {:ok, entry()} | {:error, term()}
   def ensure_registered(module) when is_atom(module) do
+    Context.reject_read_only!(:ensure_registered)
+
     cond do
       function_exported?(module, :__continuum_workflow__, 0) ->
         register_loaded(module)
@@ -168,6 +170,8 @@ defmodule Continuum.VersionRegistry do
   """
   @spec register(module(), term(), binary(), module()) :: :ok
   def register(workflow, version, hash, entrypoint) do
+    Context.reject_read_only!(:register)
+
     put_entry(%{
       workflow: workflow,
       workflow_string: inspect(workflow),
@@ -232,6 +236,8 @@ defmodule Continuum.VersionRegistry do
   @spec resolve(module() | String.t(), binary(), Instance.t()) ::
           {:ok, entry()} | {:error, term()}
   def resolve(workflow, version_hash, %Instance{} = instance) do
+    Context.reject_read_only!(:resolve)
+
     with {:ok, entry} <- resolve(workflow, version_hash),
          :ok <- ensure_durable(instance, [entry]) do
       {:ok, entry}
@@ -265,6 +271,7 @@ defmodule Continuum.VersionRegistry do
   def upsert_instance(%Instance{repo: nil}, _workflow_modules), do: :ok
 
   def upsert_instance(%Instance{} = instance, workflow_modules) do
+    Context.reject_read_only!(:upsert_instance)
     persist_entries(instance, configured_entries(workflow_modules))
   rescue
     error ->

@@ -97,7 +97,9 @@ defmodule Continuum.Schedules do
          :ok <- DurableTerm.validate(input, :schedule_input),
          {:ok, metadata} <- Continuum.VersionRegistry.ensure_registered(workflow, instance),
          {:ok, attributes} <- normalize_attributes(Keyword.get(opts, :attributes, %{})) do
-      schedule_id = SQL.normalize_id(repo, Keyword.get_lazy(opts, :id, &Ecto.UUID.generate/0))
+      schedule_id =
+        SQL.normalize_id(repo, Keyword.get_lazy(opts, :id, &Ecto.UUID.generate/0), Schedule)
+
       run_id = SQL.normalize_id(repo, Keyword.get_lazy(opts, :run_id, &Ecto.UUID.generate/0))
       now = DateTime.utc_now() |> DateTime.truncate(:microsecond)
 
@@ -137,7 +139,7 @@ defmodule Continuum.Schedules do
     instance = Instance.lookup(Keyword.get(opts, :instance, Continuum))
 
     with {:ok, repo} <- fetch_repo(instance),
-         schedule_id = SQL.normalize_id(repo, schedule_id),
+         schedule_id = SQL.normalize_id(repo, schedule_id, Schedule),
          {:ok, query} <-
            NamespacePrecondition.scope(from(s in Schedule, where: s.id == ^schedule_id), opts) do
       {count, _} =
@@ -162,7 +164,7 @@ defmodule Continuum.Schedules do
 
     with {:ok, repo} <- fetch_repo(instance),
          {:ok, query} <- NamespacePrecondition.scope(Schedule, opts) do
-      case repo.get(query, SQL.normalize_id(repo, schedule_id)) do
+      case repo.get(query, SQL.normalize_id(repo, schedule_id, Schedule)) do
         nil -> {:error, :not_found}
         schedule -> {:ok, decode(schedule)}
       end

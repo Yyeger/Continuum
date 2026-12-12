@@ -46,7 +46,11 @@ defmodule Continuum.Runtime.Journal.Postgres do
   end
 
   defp start_run_with_repo(run_id, workflow, input, opts) do
-    run_id = SQL.normalize_id(repo(), run_id)
+    # The engine is already registered under the resolved ID. A second
+    # lookup could change the spelling if a legacy SQLite row was pruned.
+    run_id =
+      if opts[:lease][:registered_run_id?], do: run_id, else: SQL.normalize_id(repo(), run_id)
+
     {changeset, workflow, namespace, idempotency_key} = prepare_run(run_id, workflow, input, opts)
 
     case Keyword.get(opts, :lease) do
@@ -885,16 +889,28 @@ defmodule Continuum.Runtime.Journal.Postgres do
     end
   end
 
-  # Resolve the address and read the validator's identity in one statement.
-  # A separate lookup by tip UUID could already see an unrelated new root.
+  # Resolve the address and read the tip's identity in one statement. When
+  # following a continuation, also verify the start we were waiting for.
+  # A separate lookup by UUID could already see an unrelated new root.
   @doc false
-  def signal_target(%Instance{repo: repo}, run_id, namespace) do
+  def resolve_target(%Instance{repo: repo}, run_id, namespace, expected_start_id \\ nil) do
+    {guard, params} =
+      if expected_start_id do
+        token = if SQL.sqlite?(repo), do: {:blob, expected_start_id}, else: expected_start_id
+
+        {"WHERE EXISTS (SELECT 1 FROM continuum_runs WHERE id = $1 AND start_id = $2)",
+         [SQL.uuid(repo, run_id), token]}
+      else
+        {"", [SQL.uuid(repo, SQL.normalize_id(repo, run_id))]}
+      end
+
     sql = """
     SELECT #{SQL.text_id(repo, "r.id")}, r.start_id, r.namespace, r.workflow, r.version_hash
     FROM continuum_runs r JOIN (#{chain_tip_sql()}) AS tip ON r.id = tip.id
+    #{guard}
     """
 
-    case SQL.query(repo, sql, [SQL.uuid(repo, SQL.normalize_id(repo, run_id))]) do
+    case SQL.query(repo, sql, params) do
       {:ok, %{rows: [[id, start_id, current, workflow, hash]]}}
       when is_binary(start_id) and (is_nil(namespace) or namespace == current) ->
         {:ok,
@@ -2866,9 +2882,12 @@ defmodule Continuum.Runtime.Journal.Postgres do
   end
 
   @impl true
-  def get_run(%Instance{} = instance, run_id, namespace \\ nil) do
+  def get_run(%Instance{} = instance, run_id, namespace \\ nil, start_id \\ nil) do
     with_repo(instance, fn ->
-      case repo().one(run_query(run_id, namespace)) do
+      query = run_query(run_id, namespace)
+      query = if start_id, do: where(query, [r], r.start_id == ^start_id), else: query
+
+      case repo().one(query) do
         nil -> nil
         run -> decode_run(run)
       end

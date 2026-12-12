@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Preserve child results while a failed parent can retry within retention.
+  Retry checks include child references inherited through `continue_as_new`.
   Retries that depend on deleted history return `:missing_child_history`.
   Archive only the contiguous expired prefix of a continuation chain.
 - Check schedule ownership again when committing a workflow start or
@@ -12,15 +13,17 @@
 - Scope Observer history reads and replay to the selected namespaces and
   repository. Keep the timeline available when workflow code is missing.
 - Generate migrations in the repository's Ecto directory. Doctor checks
-  default durable configuration and the lease token sequence or counter.
+  the default activity executor's dependencies, durable configuration and
+  the lease token sequence or counter.
   Use `--named --repo MyApp.BillingRepo` for a named runtime.
 - Replay parallel compensation batches in named queries and keep UTC leases,
   timers and retries working during timezone provider outages.
 - Return `:incomplete_history` when a named query finds gaps or stops at
   a pending effect in a completed run. Manual retries can recover a child's
   recorded outcome from a snapshot when the parent awaits it again.
-- Reject stale pruning plans if the chain has grown or a run no longer
-  meets the original age cutoff. Reserve archived IDs still referenced by runs.
+- Reject stale pruning plans if the chain has grown, a child moved to a
+  successor during locking or a run no longer meets the original age cutoff.
+  Reserve archived IDs still referenced by runs.
 - Check the expected namespace on locked signal and cancellation writes,
   lease acquisition and await results, including when a run ID is reused.
 - Preserve the schedule retry budget during drain and the cron cursor
@@ -47,24 +50,26 @@
 - Give pending cancellations priority after lease expiry, including runs
   waiting on future timers. Unreadable workflow inputs no longer block a batch.
 
-- Bind lease adoption and signal validation to the physical run start.
+- Bind lease adoption, signal validation and durable waits to the physical run start.
   Recheck a successor's signal contract when its version changes. A parent
   can pass an already completed child's reference to its successor.
 - Exclude pending cancellations from activity claims and check again at
   startup. Defer unreadable tasks without using an attempt or stalling peers.
 - Recheck the journal during long awaits, freeze named query answers on
-  suspension and prevent lifecycle operations during read-only replay.
+  suspension and block operator and lifecycle actions during read-only replay.
 - Preserve `nil` in signal mailboxes and keyed activity results. Track the
   originating task for pruning and use database time for result writes and
   schedule retries.
-- Normalize raw UUIDs at ingress, isolate unreadable recurring inputs,
+- Preserve existing raw SQLite UUIDs during recovery and schedule dispatch.
+  Normalize new UUIDs at ingress, isolate unreadable recurring inputs,
   handle calendar rollbacks across midnight, refresh Observer links using
   canonical IDs and inherit parent namespaces in memory.
 
 **Database upgrade required.** On PostgreSQL and SQLite, follow the
 [upgrade instructions](guides/schedules.md#upgrade-an-existing-installation)
 before running this revision. Existing v0.11.0 installations need the
-`--from 0.11.0` migration.
+`--from 0.11.0` migration. It also transfers completed children to their
+verified parent successors.
 
 ## v0.11.0 — 2026-12-12 — Cron and timezone-aware schedules
 
