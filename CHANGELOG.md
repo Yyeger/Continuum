@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.9.5 — 2026-12-12 — Observer for operators
+
+- Choose a host-authorized namespace, filter state counts and see the latest
+  wait, execution tree, journal timeline and activity attempts.
+- Inspect upcoming starts, pause or resume a recurring schedule and preview a
+  backfill. Activity retries require an audit reason and confirmation.
+- Use `read_only: true` to block changes, including forged events. Keep the
+  host's authenticated pipeline and LiveView hooks. The default allows
+  administrators to inspect all namespaces. Restrict access with `:namespaces`
+  or a host hook. Restricted mounts exclude global health.
+- Update the Observer stylesheet for narrow screens and system dark mode.
+  Refresh the host's static assets when upgrading. No migration is needed.
+
 ## v0.9.4 — 2026-12-12 — Reliability and developer experience
 
 - Keep expired child results until the parent is terminal. Archive consumed

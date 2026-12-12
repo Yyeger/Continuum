@@ -19,7 +19,7 @@ Add the adapter next to Continuum:
 ```elixir
 def deps do
   [
-    {:continuum, "~> 0.9.4"},
+    {:continuum, "~> 0.9.5"},
     {:ecto_sqlite3, "~> 0.25"}
   ]
 end

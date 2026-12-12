@@ -22,6 +22,12 @@ defmodule Continuum.Observer.Router do
     * `:instance` - Continuum instance name. Defaults to `Continuum`.
     * `:on_mount` - host authentication/authorization hooks passed to the
       LiveView session, including reconnects and replay diagnostics.
+    * `:namespaces` - allowed namespace strings. Defaults to `:all`, for
+      instance administrators. Restricted mounts hide instance-wide health.
+    * `:read_only` - disable mutations on the server and in the UI.
+      Defaults to `false`. A host hook can further restrict access via
+      `:observer_namespaces` and `:observer_read_only` assigns. Set
+      `:observer_operator` to identify the operator in activity retry audits.
     * `:layout` - Optional `{Module, :function}` LiveView layout passed through
       to `Phoenix.LiveView.Router.live_session/3`. Use this when you need a
       custom HTML chrome around the Observer (for example to load the LV.js
@@ -41,6 +47,8 @@ defmodule Continuum.Observer.Router do
 
     base = "/" <> (path |> String.trim() |> String.trim("/"))
     instance = Keyword.get(opts, :instance, Continuum)
+    namespaces = Keyword.get(opts, :namespaces, :all)
+    read_only = Keyword.get(opts, :read_only, false)
 
     layout =
       case Keyword.get(opts, :layout) do
@@ -53,7 +61,13 @@ defmodule Continuum.Observer.Router do
 
     quote do
       scoped_base = Phoenix.Router.scoped_path(__MODULE__, unquote(base))
-      session = %{"instance" => unquote(Macro.escape(instance)), "observer_path" => scoped_base}
+
+      session = %{
+        "instance" => unquote(instance),
+        "observer_path" => scoped_base,
+        "namespaces" => unquote(namespaces),
+        "read_only" => unquote(read_only)
+      }
 
       live_session_opts =
         if unquote(layout_ast) do
@@ -76,6 +90,13 @@ defmodule Continuum.Observer.Router do
           Continuum.Observer.RunLive,
           :show,
           as: :continuum_observer_run
+        )
+
+        Phoenix.LiveView.Router.live(
+          unquote(base) <> "/schedules",
+          Continuum.Observer.SchedulesLive,
+          :index,
+          as: :continuum_observer_schedules
         )
 
         Phoenix.LiveView.Router.live(

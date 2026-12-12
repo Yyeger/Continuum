@@ -27,27 +27,84 @@ authorization logic; the host application owns access control. The optional
 `on_mount:` hooks run in the LiveView session as well as on reconnects. Use
 them to enforce the same admin access as the HTTP pipeline.
 
-The Observer provides:
+## Limit what an operator can see and do
 
-* a runs index at `/continuum` with state, workflow, run id search, and stable
-  cursor pagination
-* a run detail page at `/continuum/runs/:id` with run metadata and decoded
-  journal events
-* operator actions for cancelling a run and sending a JSON signal payload
-* read-only replay diagnostics on each run detail page
-* an operational health panel at `/continuum/health` backed by
-  `Continuum.Health`, including partition/version drift, run wait reasons,
-  durable wake and timer lag, lease heartbeats, activity queues, dead-letter
-  candidates, and signal backlog
+An unrestricted mount is for instance administrators. The selector lists
+`default` and namespaces in the instance's runs, one-shot schedules and
+recurring definitions. For example, open `/continuum?namespace=retail` or
+select `enterprise` to see the corresponding orders. Limit a mount to a
+list of namespaces and disable mutations with router options.
 
-Health repairs in the panel always perform a dry-run preview first. The
-confirmation step executes the same fenced, idempotent repair API exposed by
-`mix continuum.health`; stale lease epochs, owners, and attempts are rejected.
+```elixir
+continuum_observer "/orders",
+  namespaces: ["retail", "enterprise"],
+  read_only: true,
+  on_mount: [{MyAppWeb.AdminAuth, :require_order_access}]
+```
 
-The index subscribes to the per-instance `"continuum:runs"` PubSub topic. That
-topic intentionally receives only coarse state changes and terminal
-transitions. Detail pages subscribe to the existing per-run topic,
-`"continuum:run:<run_id>"`.
+A host `on_mount` hook can set these socket assigns after authenticating the
+operator on both the initial request and reconnect.
+
+```elixir
+{:cont,
+ Phoenix.Component.assign(socket,
+   observer_namespaces: operator.allowed_namespaces,
+   observer_read_only: !operator.can_manage_workflows,
+   observer_operator: operator.email
+ )}
+```
+
+The two namespace lists intersect. An empty list grants no access. The router
+and hook can each require read-only access. Browser parameters cannot expand
+these grants. The global health report covers the whole instance and is
+unavailable on namespace-restricted mounts. Keep authentication in the host
+pipeline and hook even for read-only access. These controls apply to the
+mounted UI. Host code calling Continuum APIs must authorize those calls too.
+
+## Find a run and inspect its history
+
+The index groups counts across the selected namespace and search filters,
+including runs beyond the current page. Choose a count to narrow the results
+to that state. Select it again to clear the state filter. Changing namespaces
+resets filters and pagination. A suspended run's wait hint comes from its last
+journal event and can lag a concurrent wake.
+
+Open a run to see its execution tree. Follow parent, child and continuation
+links to inspect related runs. The timeline follows journal sequence, including
+manual retries. Automatic activity attempts appear under their scheduling
+event in recording order, up to 500 attempt records per event page. The activity
+panel shows the first 100 tasks and their latest heartbeat. Hover over a
+timestamp for full precision.
+
+The runs and detail views subscribe to the per-instance `continuum:runs`
+topic and reload scoped data on state changes. They do not subscribe to
+per-run result payloads.
+
+## Operate a workflow
+
+* Send a JSON signal or cancel an active run from its detail page.
+* For a discarded or dead-lettered activity on a failed run, enter an audit
+  reason and select **Preview retry**. Review the timeout and retry policy.
+  Check whether the original attempt produced an external effect before
+  choosing **Confirm retry**. The server retains the plan and rechecks
+  eligibility when executing it. The audit uses `observer_operator` or
+  `"observer"` when the host supplies no identity. The same restrictions
+  as `Continuum.ActivityOperations.retry/2` apply.
+* Open `/continuum/schedules` for recurring definitions and the next 25
+  pending starts. Pause or resume a definition in the selected namespace.
+  Already queued work keeps its current state. Preview a historical UTC
+  range of up to 100 slots. The UI never queues backfills. Use
+  `Continuum.Schedules.backfill/4` to commit a reviewed range.
+* Instance administrators can inspect `/continuum/health` for version
+  and partition drift, stalled work, leases and queues. Repairs use a
+  dry run and explicit confirmation through the same fenced API as
+  `mix continuum.health`.
+
+Read-only views retain inspection, backfill previews and replay. The UI
+hides mutation controls and the server ignores mutation events, including
+direct submissions.
+
+## Data handling
 
 Event payloads are decoded with `:erlang.binary_to_term/2` using `[:safe]` because Continuum
 stores its own journal data as `bytea`. Treat database write access as trusted;
@@ -98,7 +155,7 @@ Continuum.list_runs(
 )
 ```
 
-Continuum includes `priv/static/observer.css` as a small baseline stylesheet.
+Continuum includes `priv/static/observer.css` with responsive controls, a narrow-screen run list and a dark theme selected by the system color preference.
 Copy or serve it from your host app if you want the default styling. One simple
 option is to serve it directly from the Continuum dependency:
 

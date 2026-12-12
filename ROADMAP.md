@@ -1,8 +1,8 @@
 # Continuum roadmap
 
-The current package version is **0.9.4**. See [mix.exs](mix.exs) and
+The current package version is **0.9.5**. See [mix.exs](mix.exs) and
 the [changelog](CHANGELOG.md) for release notes and verification.
-Milestones from v0.9.5 through v1.0.0 are proposals.
+Milestones from v0.9.6 through v1.0.0 are proposals.
 
 ## v0.9.4 — Reliability and developer experience
 
@@ -105,9 +105,9 @@ Keep the existing dependency audit and in-memory tests.
   generated documentation links, the downstream consumer and `mix hex.build`.
   Record the results and any upgrade instructions in the release notes.
 
-## Later milestones under consideration
+## Release milestones
 
-### v0.9.5 — Observer and developer experience
+### v0.9.5 (implemented) — Observer and developer experience
 
 Make it easy to answer three questions from the [Observer](guides/observer.md).
 Which runs need attention? What is each run waiting for? What can an operator

@@ -4,6 +4,42 @@ if Code.ensure_loaded?(Phoenix.Component) do
 
     use Phoenix.Component
 
+    alias Continuum.Observer.Path
+
+    attr(:scope, :map, required: true)
+    attr(:namespace, :string, default: nil)
+    attr(:active, :atom, required: true)
+    attr(:flash, :map, required: true)
+
+    def navigation(assigns) do
+      ~H"""
+      <nav class="co-nav" aria-label="Continuum Observer">
+        <strong>Continuum</strong>
+        <a href={Path.runs(@scope.path, @namespace)} aria-current={if @active == :runs, do: "page"}>Runs</a>
+        <a href={Path.schedules(@scope.path, @namespace)} aria-current={if @active == :schedules, do: "page"}>Schedules</a>
+        <a :if={@scope.allowed == :all} href={Path.health(@scope.path)} aria-current={if @active == :health, do: "page"}>Operational health</a>
+        <span :if={@scope.read_only} class="co-read-only">Read only</span>
+      </nav>
+      <p :if={Phoenix.Flash.get(@flash, :error)} role="alert" class="co-alert">{Phoenix.Flash.get(@flash, :error)}</p>
+      <p :if={Phoenix.Flash.get(@flash, :info)} role="status" class="co-notice">{Phoenix.Flash.get(@flash, :info)}</p>
+      """
+    end
+
+    attr(:namespace, :string, required: true)
+    attr(:namespaces, :list, required: true)
+
+    def namespace_selector(assigns) do
+      ~H"""
+      <form :if={@namespaces != []} id="co-namespace" phx-change="namespace" class="co-toolbar">
+        <label for="co-namespace-select">Namespace</label>
+        <select id="co-namespace-select" name="namespace">
+          <option :for={name <- @namespaces} value={name} selected={name == @namespace}>{name}</option>
+        </select>
+      </form>
+      <p :if={@namespaces == []} class="co-empty">No namespaces available.</p>
+      """
+    end
+
     attr(:state, :atom, required: true)
 
     def state_badge(assigns) do
@@ -16,7 +52,7 @@ if Code.ensure_loaded?(Phoenix.Component) do
 
     def timestamp(assigns) do
       ~H"""
-      <span class="co-timestamp"><%= format_time(@value) %></span>
+      <span class="co-timestamp" title={exact_time(@value)}>{format_time(@value)}</span>
       """
     end
 
@@ -49,8 +85,11 @@ if Code.ensure_loaded?(Phoenix.Component) do
       end
     end
 
+    defp exact_time(%DateTime{} = value), do: DateTime.to_iso8601(value)
+    defp exact_time(_), do: nil
+
     defp format_time(nil), do: "-"
-    defp format_time(%DateTime{} = value), do: DateTime.to_iso8601(value)
+    defp format_time(%DateTime{} = value), do: Calendar.strftime(value, "%d %b %Y, %H:%M:%S UTC")
     defp format_time(%NaiveDateTime{} = value), do: NaiveDateTime.to_iso8601(value)
     defp format_time(value), do: to_string(value)
   end

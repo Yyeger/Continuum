@@ -94,6 +94,15 @@ defmodule Continuum.Query do
     end
   end
 
+  @doc false
+  def counts_by_state(opts) do
+    with {:ok, instance} <- repo_instance(opts),
+         {:ok, query} <- build_query(opts, SQL.dialect(instance.repo)) do
+      counts = instance.repo.all(from(r in query, group_by: r.state, select: {r.state, count()}))
+      {:ok, Map.new(counts)}
+    end
+  end
+
   @doc """
   Loads one run by id.
   """

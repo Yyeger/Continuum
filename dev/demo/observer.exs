@@ -72,7 +72,7 @@ defmodule ContinuumDemo.ObserverRouter do
   scope "/" do
     pipe_through(:browser)
 
-    continuum_observer("/continuum")
+    continuum_observer("/continuum", read_only: true)
   end
 end
 

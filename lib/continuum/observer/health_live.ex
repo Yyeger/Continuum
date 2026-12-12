@@ -4,21 +4,32 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
 
     use Phoenix.LiveView
 
+    alias Continuum.Observer.{Components, Scope}
+
     @impl true
     def mount(_params, session, socket) do
+      scope = Scope.new(session, socket.assigns)
+
       socket =
         socket
-        |> assign(:instance, Map.get(session, "instance", Continuum))
-        |> assign(:observer_path, Map.get(session, "observer_path", "/continuum"))
+        |> assign(:scope, scope)
+        |> assign(:instance, scope.instance)
         |> assign(:report, nil)
         |> assign(:pending_repair, nil)
-        |> load_report()
 
-      {:ok, socket}
+      if scope.allowed == :all,
+        do: {:ok, load_report(socket)},
+        else: {:ok, redirect(socket, to: scope.path)}
     end
 
     @impl true
+    def handle_event(_event, _params, %{assigns: %{scope: %{allowed: names}}} = socket)
+        when names != :all, do: {:noreply, socket}
+
     def handle_event("refresh", _params, socket), do: {:noreply, load_report(socket)}
+
+    def handle_event(_event, _params, %{assigns: %{scope: %{read_only: true}}} = socket),
+      do: {:noreply, socket}
 
     def handle_event("repair", params, socket) do
       repair = repair_params(params)
@@ -63,9 +74,9 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
     def render(assigns) do
       ~H"""
       <main class="co-shell">
+        <Components.navigation scope={@scope} active={:health} flash={@flash} />
         <header class="co-header">
           <div>
-            <a href={Continuum.Observer.Path.runs(@observer_path)} class="co-back">Runs</a>
             <h1>Operational health</h1>
             <p>Durable state for <code><%= inspect(@instance) %></code></p>
           </div>
@@ -108,7 +119,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
             <%= for version <- @report.workflow_versions.missing_in_database do %>
               <div class="co-health-finding">
                 <code><%= version.workflow %> <%= version.version_hash %></code>
-                <button phx-click="repair" phx-value-action="retry" phx-value-target={version.workflow}>Preview retry</button>
+                <button :if={!@scope.read_only} phx-click="repair" phx-value-action="retry" phx-value-target={version.workflow}>Preview retry</button>
               </div>
             <% end %>
           </section>
@@ -131,12 +142,12 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
               <p class="co-empty">No delayed durable wake evidence.</p>
             <% end %>
             <%= for wake <- @report.runs.lost_wake_candidates do %>
-              <.finding finding={wake} label={"Run #{wake.run_id} wake delayed #{duration(wake.lag_ms)}"}>
+              <.finding read_only={@scope.read_only} finding={wake} label={"Run #{wake.run_id} wake delayed #{duration(wake.lag_ms)}"}>
                 <button phx-click="repair" phx-value-action="wake" phx-value-target={wake.run_id} phx-value-lease-token={wake.lease_token}>Preview wake</button>
               </.finding>
             <% end %>
             <%= for timer <- @report.timers.overdue do %>
-              <.finding finding={timer} label={"Timer #{timer.timer_id} overdue #{duration(timer.overdue_ms)}"}>
+              <.finding read_only={@scope.read_only} finding={timer} label={"Timer #{timer.timer_id} overdue #{duration(timer.overdue_ms)}"}>
                 <%= if timer.lease_token do %>
                   <button phx-click="repair" phx-value-action="wake" phx-value-target={timer.run_id} phx-value-lease-token={timer.lease_token}>Preview wake</button>
                 <% end %>
@@ -154,7 +165,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
                     <td><code><%= lease.run_id %></code></td><td><code><%= lease.owner %></code></td><td><%= lease.epoch %></td>
                     <td><%= duration(lease.age_ms) %></td><td><%= duration(lease.heartbeat_lag_ms) %></td><td><%= inspect(lease.expires_at) %></td>
                     <td>
-                      <%= if lease.expired do %>
+                      <%= if lease.expired and !@scope.read_only do %>
                         <button phx-click="repair" phx-value-action="release_expired_lease" phx-value-target={lease.run_id} phx-value-lease-owner={lease.owner} phx-value-lease-token={lease.epoch}>Preview release</button>
                       <% else %>-<% end %>
                     </td>
@@ -175,12 +186,12 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
               <div><span>Catch-up lag</span><%= duration(@report.signals.catch_up_lag_ms) %></div>
             </div>
             <%= for task <- @report.activities.expired_leases do %>
-              <.finding finding={task} label={"Task #{task.task_id} lease expired #{duration(task.overdue_ms)} ago"}>
+              <.finding read_only={@scope.read_only} finding={task} label={"Task #{task.task_id} lease expired #{duration(task.overdue_ms)} ago"}>
                 <button phx-click="repair" phx-value-action="requeue_activity" phx-value-target={task.task_id} phx-value-lease-owner={task.lease_owner} phx-value-attempt={task.attempt}>Preview requeue</button>
               </.finding>
             <% end %>
             <%= for task <- @report.activities.dead_letter_candidates do %>
-              <.finding finding={task} label={"Dead-letter candidate #{task.task_id}: #{inspect(task.error)}"} />
+              <.finding read_only={@scope.read_only} finding={task} label={"Dead-letter candidate #{task.task_id}"} />
             <% end %>
           </section>
         <% else %>
@@ -191,6 +202,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
     end
 
     attr(:finding, :map, required: true)
+    attr(:read_only, :boolean, required: true)
     attr(:label, :string, required: true)
     slot(:inner_block)
 
@@ -198,7 +210,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
       ~H"""
       <div class={"co-health-finding #{if @finding.reviewed, do: "co-reviewed", else: ""}"}>
         <span><%= @label %><%= if @finding.reviewed, do: " (reviewed)" %></span>
-        <div>
+        <div :if={!@read_only}>
           <%= render_slot(@inner_block) %>
           <button :if={!@finding.reviewed} phx-click="repair" phx-value-action="mark_reviewed" phx-value-target={@finding.subject_id} phx-value-finding-type={@finding.finding_type} phx-value-fingerprint={@finding.fingerprint}>Preview review</button>
         </div>
@@ -221,7 +233,11 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
     defp run_repair(socket, repair, execute?) do
       opts =
         repair.opts ++
-          [instance: socket.assigns.instance, execute: execute?, reviewed_by: "observer"]
+          [
+            instance: socket.assigns.instance,
+            execute: execute?,
+            reviewed_by: socket.assigns.scope.operator
+          ]
 
       Continuum.Observer.repair_health(repair.action, repair.target, opts)
     end

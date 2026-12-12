@@ -79,7 +79,8 @@ defmodule Continuum.Observer do
     * `:state` - atom/string run state filter.
     * `:workflow` - workflow module substring filter.
     * `:search` - run id or workflow substring filter.
-    * `:page` - 1-based page number.
+    * `:namespace` - run namespace, defaulting to `"default"`.
+    * `:cursor` - opaque keyset from the preceding page.
     * `:per_page` - page size, capped at 100.
   """
   @spec list_runs(keyword()) ::
@@ -113,7 +114,11 @@ defmodule Continuum.Observer do
   call it behind the same host authorization as the run detail view.
   """
   @spec replay_report(binary(), keyword()) :: {:ok, map()} | {:error, term()}
-  def replay_report(run_id, opts \\ []), do: Continuum.Observer.ReplayReport.run(run_id, opts)
+  def replay_report(run_id, opts \\ []) do
+    with :ok <- authorize_run(run_id, opts) do
+      Continuum.Observer.ReplayReport.run(run_id, opts)
+    end
+  end
 
   @doc """
   Builds the operational health report shown by the Observer health panel.
@@ -159,7 +164,8 @@ defmodule Continuum.Observer do
   @spec list_events(binary(), keyword()) ::
           {:ok, Continuum.Page.t(map())} | {:error, term()}
   def list_events(run_id, opts \\ []) do
-    with {:ok, instance} <- repo_instance(opts) do
+    with :ok <- authorize_run(run_id, opts),
+         {:ok, instance} <- repo_instance(opts) do
       limit = event_limit(opts)
       after_seq = after_seq(opts)
 
@@ -190,7 +196,8 @@ defmodule Continuum.Observer do
   """
   @spec list_activity_tasks(binary(), keyword()) :: {:ok, [map()]} | {:error, term()}
   def list_activity_tasks(run_id, opts \\ []) do
-    with {:ok, instance} <- repo_instance(opts) do
+    with :ok <- authorize_run(run_id, opts),
+         {:ok, instance} <- repo_instance(opts) do
       tasks =
         instance.repo.all(
           from(t in ActivityTask,
@@ -246,7 +253,8 @@ defmodule Continuum.Observer do
   @spec signal_contracts(binary(), keyword()) ::
           {:ok, Continuum.SignalContract.contracts()} | {:error, term()}
   def signal_contracts(run_id, opts \\ []) do
-    with {:ok, instance} <- repo_instance(opts) do
+    with :ok <- authorize_run(run_id, opts),
+         {:ok, instance} <- repo_instance(opts) do
       Continuum.SignalContract.contracts_for_run(
         instance,
         Continuum.Runtime.Journal.for_repo(instance.repo),
@@ -296,10 +304,23 @@ defmodule Continuum.Observer do
     end
   end
 
+  defp authorize_run(run_id, opts) do
+    if Keyword.has_key?(opts, :namespace) do
+      with {:ok, instance} <- repo_instance(opts),
+           {:ok, query} <- Continuum.Runtime.NamespacePrecondition.scope(Run, opts) do
+        if instance.repo.exists?(where(query, [r], r.id == ^run_id)),
+          do: :ok,
+          else: {:error, :not_found}
+      end
+    else
+      :ok
+    end
+  end
+
   defp observer_runtime_opts(opts) do
     instance_name = Keyword.get(opts, :instance, Continuum)
     instance = Instance.lookup(instance_name)
-    runtime_opts = [instance: instance_name]
+    runtime_opts = [instance: instance_name] ++ Keyword.take(opts, [:namespace])
 
     if instance.repo do
       Keyword.put(runtime_opts, :journal, Continuum.Runtime.Journal.for_repo(instance.repo))

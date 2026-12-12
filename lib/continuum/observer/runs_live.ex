@@ -5,22 +5,24 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
     use Phoenix.LiveView
 
     import Continuum.Observer.Components
+    alias Continuum.Observer.{Dashboard, Path, Scope}
 
     @refresh_ms 75
 
     @impl true
     def mount(params, session, socket) do
-      instance = Map.get(session, "instance", Continuum)
-      observer_path = Map.get(session, "observer_path", "/continuum")
+      scope = Scope.new(session, socket.assigns)
 
       if connected?(socket) do
-        Continuum.Observer.subscribe_runs(instance: instance)
+        Continuum.Observer.subscribe_runs(instance: scope.instance)
       end
 
       socket =
         socket
-        |> assign(:instance, instance)
-        |> assign(:observer_path, observer_path)
+        |> assign(:scope, scope)
+        |> assign(:namespaces, Scope.choices(scope))
+        |> assign(:counts, %{})
+        |> assign(:waits, %{})
         |> assign(:refresh_ref, nil)
         |> assign(:runs, [])
         |> assign(:cursor, nil)
@@ -33,17 +35,28 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
 
     @impl true
     def handle_params(params, _uri, socket) do
-      {:noreply, socket |> assign_filters(params) |> load_runs()}
+      namespace = Scope.select_namespace(socket.assigns.namespaces, params["namespace"])
+      {:noreply, socket |> assign(:namespace, namespace) |> assign_filters(params) |> load_runs()}
     end
 
     @impl true
+    def handle_event("namespace", %{"namespace" => name}, socket) do
+      namespace = Scope.select_namespace(socket.assigns.namespaces, name)
+      {:noreply, push_patch(socket, to: Path.runs(socket.assigns.scope.path, namespace))}
+    end
+
+    def handle_event("state", %{"state" => state}, socket) when is_binary(state) do
+      filters = %{
+        "state" => state,
+        "search" => socket.assigns.search,
+        "workflow" => socket.assigns.workflow
+      }
+
+      {:noreply, socket |> assign_filters(filters) |> load_runs()}
+    end
+
     def handle_event("filter", %{"filters" => filters}, socket) do
-      {:noreply,
-       socket
-       |> assign(:cursor, nil)
-       |> assign(:cursor_stack, [])
-       |> assign_filters(filters)
-       |> load_runs()}
+      {:noreply, socket |> assign_filters(filters) |> load_runs()}
     end
 
     def handle_event("page", %{"direction" => "next"}, socket) do
@@ -78,32 +91,42 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
     def render(assigns) do
       ~H"""
       <main class="co-shell">
+        <.navigation scope={@scope} namespace={@namespace} active={:runs} flash={@flash} />
         <header class="co-header">
           <div>
-            <h1>Continuum</h1>
-            <p>Workflow runs for <code><%= inspect(@instance) %></code></p>
+            <h1>Workflow runs</h1>
+            <p>Instance <code>{inspect(@scope.instance)}</code></p>
           </div>
-          <a href={Continuum.Observer.Path.health(@observer_path)} class="co-back">Operational health</a>
+          <.namespace_selector namespace={@namespace} namespaces={@namespaces} />
         </header>
 
+        <section id="co-counts" aria-label="Filter by run state">
+          <button :for={state <- ~w(running suspended failed completed cancelled)}
+                  id={"co-count-#{state}"} phx-click="state" phx-value-state={if @state == state, do: "", else: state}
+                  aria-pressed={to_string(@state == state)} class={"co-badge-#{state}"}>
+            <span>{String.capitalize(state)}</span>
+            <strong>{Map.get(@counts, state, 0)}</strong>
+          </button>
+        </section>
+
         <form id="co-runs-filter" phx-change="filter" class="co-toolbar">
-          <input type="search" name="filters[search]" value={@search} placeholder="Run id or workflow" />
-          <select name="filters[state]">
+          <input type="search" name="filters[search]" value={@search} placeholder="Run ID or workflow" aria-label="Run ID or workflow" phx-debounce="250" />
+          <select name="filters[state]" aria-label="State">
             <option value="" selected={@state in [nil, ""]}>All states</option>
             <%= for state <- ~w(running suspended completed failed cancelled) do %>
               <option value={state} selected={@state == state}><%= state %></option>
             <% end %>
           </select>
-          <input type="search" name="filters[workflow]" value={@workflow} placeholder="Workflow" />
+          <input type="search" name="filters[workflow]" value={@workflow} placeholder="Workflow" aria-label="Workflow" phx-debounce="250" />
         </form>
 
         <section class="co-table-wrap">
-          <table class="co-table">
+          <table class="co-table co-runs">
             <thead>
               <tr>
-                <th>Run</th>
+                <th>Workflow and run ID</th>
                 <th>State</th>
-                <th>Workflow</th>
+                <th>Waiting for</th>
                 <th>Started</th>
                 <th>Completed</th>
               </tr>
@@ -114,11 +137,11 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
               <% else %>
                 <%= for run <- @runs do %>
                   <tr>
-                    <td><a href={Continuum.Observer.Path.run(@observer_path, run.run_id)}><code><%= run.run_id %></code></a></td>
-                    <td><.state_badge state={run.state} /></td>
-                    <td><%= run.workflow %></td>
-                    <td><.timestamp value={run.started_at} /></td>
-                    <td><.timestamp value={run.completed_at} /></td>
+                    <td><a href={Path.run(@scope.path, run.run_id)}>{String.trim_leading(run.workflow, "Elixir.")}<code>{run.run_id}</code></a></td>
+                    <td data-label="State"><.state_badge state={run.state} /></td>
+                    <td data-label="Waiting for">{@waits[run.run_id] || "–"}</td>
+                    <td data-label="Started"><.timestamp value={run.started_at} /></td>
+                    <td data-label="Completed"><.timestamp value={run.completed_at} /></td>
                   </tr>
                 <% end %>
               <% end %>
@@ -137,26 +160,39 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
 
     defp assign_filters(socket, params) do
       socket
-      |> assign(:search, Map.get(params, "search", ""))
-      |> assign(:state, Map.get(params, "state", ""))
-      |> assign(:workflow, Map.get(params, "workflow", ""))
+      |> assign(:cursor, nil)
+      |> assign(:cursor_stack, [])
+      |> assign(:search, filter(params["search"]))
+      |> assign(:state, filter(params["state"]))
+      |> assign(:workflow, filter(params["workflow"]))
     end
 
+    defp filter(value) when is_binary(value), do: value
+    defp filter(_), do: ""
+
+    defp load_runs(%{assigns: %{namespace: nil}} = socket), do: socket
+
     defp load_runs(socket) do
+      instance = socket.assigns.scope.instance
+
       opts = [
-        instance: socket.assigns.instance,
+        instance: instance,
+        namespace: socket.assigns.namespace,
+        include_payloads: false,
         search: socket.assigns.search,
         state: socket.assigns.state,
         workflow: socket.assigns.workflow,
         cursor: socket.assigns.cursor
       ]
 
-      case Continuum.Observer.list_runs(opts) do
-        {:ok, page} ->
-          socket
-          |> assign(:runs, page.entries)
-          |> assign(:next_cursor, page.next_cursor)
-
+      with {:ok, page} <- Continuum.Observer.list_runs(opts),
+           {:ok, counts} <- Continuum.Query.counts_by_state(Keyword.delete(opts, :state)) do
+        socket
+        |> assign(:runs, page.entries)
+        |> assign(:counts, counts)
+        |> assign(:waits, Dashboard.waits(instance, page.entries))
+        |> assign(:next_cursor, page.next_cursor)
+      else
         {:error, reason} ->
           socket
           |> assign(:runs, [])

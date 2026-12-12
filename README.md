@@ -224,7 +224,7 @@ Add Continuum and a Postgres driver to your dependencies:
 ```elixir
 def deps do
   [
-    {:continuum, "~> 0.9.4"},
+    {:continuum, "~> 0.9.5"},
     {:postgrex, "~> 0.22.4"}
   ]
 end
@@ -324,7 +324,7 @@ end
   100 historical slots and queues missing occurrences with `execute: true`.
   Retrying preserves existing run IDs and the next scheduled occurrence.
 
-Both features work on PostgreSQL and SQLite. No migration is needed from v0.9.x. [Scheduling examples](https://github.com/Yyeger/Continuum/blob/v0.9.4/guides/schedules.md)
+Both features work on PostgreSQL and SQLite. No migration is needed from v0.9.x. [Scheduling examples](https://github.com/Yyeger/Continuum/blob/v0.9.5/guides/schedules.md)
 
 ### Operations & observability
 
@@ -373,14 +373,24 @@ end
 
 ## Observer
 
-The optional `Continuum.Observer` LiveView lists runs, renders the journal
-event timeline per run, and includes an operational health panel for
-partitions, workflow versions, durable wakes, timers, leases, activities, and
-signals. It exposes operator actions for cancelling a run, sending a signal,
-and previewing fenced repairs. It is mounted from a host Phoenix router and
-ships no authentication of its own — wrap it in your existing admin pipeline.
+Select **retail** in the [orders example](https://github.com/Yyeger/Continuum/tree/main/examples/continuum_example_orders)
+and click **Suspended** to find orders waiting for a signal. Open a run to
+see its timeline, activity attempts, parent, children and continuations.
 
-![Continuum Observer runs index](https://raw.githubusercontent.com/Yyeger/Continuum/main/dev/ui.png)
+![Retail orders filtered by namespace in the Observer](https://raw.githubusercontent.com/Yyeger/Continuum/main/dev/ui.png)
+
+| Task | Read-only access | Operator access |
+| --- | --- | --- |
+| Inspect a run | Timeline, execution tree, replay | Also send a signal or cancel |
+| Review failed work | Inspect attempts and progress | Also preview and confirm a retry |
+| Manage schedules | Upcoming starts and backfill previews | Also pause and resume |
+| Review instance health | Findings for global admins | Also preview and confirm repairs |
+
+![Upcoming orders and a subscription schedule in dark mode](https://raw.githubusercontent.com/Yyeger/Continuum/main/dev/observer-schedules.png)
+
+The host authenticates the user. Restrict the mount to authorized namespaces
+or narrow access per user in a LiveView `on_mount` hook. Global health is
+available only with unrestricted namespace access.
 
 ```elixir
 import Continuum.Observer.Router
@@ -388,7 +398,10 @@ import Continuum.Observer.Router
 scope "/admin" do
   pipe_through [:browser, :authenticate_admin]
 
-  continuum_observer "/continuum", instance: :myapp_continuum
+  continuum_observer "/continuum",
+    instance: :myapp_continuum,
+    namespaces: ["retail", "enterprise"],
+    read_only: true
 end
 ```
 
@@ -429,7 +442,7 @@ Upgrading? See the [migration guides](https://github.com/Yyeger/Continuum/tree/m
 
 ## Status
 
-Continuum is **v0.9.4 (pre-1.0)**. The durable engine, determinism enforcement,
+Continuum is **v0.9.5 (pre-1.0)**. The durable engine, determinism enforcement,
 workflow composition, observability, and clustering surface are implemented and
 covered by tests, including crash-resume, lease-fencing races, and
 property-based replay. APIs may still change before 1.0 — pin to a specific
