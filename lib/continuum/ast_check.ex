@@ -110,6 +110,8 @@ defmodule Continuum.AstCheck do
     {Continuum, :signal_unique} => "send signals outside workflow code or through an activity",
     {Continuum, :set_attributes} => "set attributes outside workflow code or through an activity",
     {Continuum, :schedule_at} => "create schedules outside workflow code or through an activity",
+    {Continuum, :schedule_cron} =>
+      "create calendar schedules outside workflow code or through an activity",
     {Continuum, :schedule_every} =>
       "create recurring schedules outside workflow code or through an activity",
     {Continuum, :signal} =>
@@ -270,6 +272,8 @@ defmodule Continuum.AstCheck do
   # per-function hints above still win; this catches the rest of the module
   # without enumerating it (`:ets.select/2`, `File.rm_rf/1`, and so on).
   @forbidden_modules %{
+    Continuum.RecurringSchedules.Cron =>
+      "calendar rules read mutable timezone data; use an activity",
     Continuum.RecurringSchedules => "schedule operations bypass the journal; use an activity",
     Continuum.Schedules => "schedule operations bypass the journal; use an activity",
     File => "file system access bypasses the journal; wrap in an activity",

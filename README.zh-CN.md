@@ -78,7 +78,7 @@ end
 ```elixir
 def deps do
   [
-    {:continuum, "~> 0.10.0"},
+    {:continuum, "~> 0.11.0"},
     {:postgrex, "~> 0.22.4"}
   ]
 end
@@ -170,7 +170,12 @@ end
 - **补跑错过的周期任务。** `Continuum.Schedules.backfill/4` 默认预览最多 100 个历史执行时间点。
   传入 `execute: true` 后，调度器会按重叠策略处理缺失的任务。重复提交会保留已有的运行 ID 和下一次计划执行时间。
 
-这两项功能均支持 PostgreSQL 和 SQLite。从 v0.9.0、v0.9.1 或 v0.9.2 升级均无需迁移数据库。[调度示例](./guides/schedules.md)
+使用 `Continuum.schedule_cron/4` 可以按当地时间调度工作流。例如，`0 9 1 * *` 配合
+`time_zone: "Europe/Rome"` 表示每月第一天罗马时间上午九点执行。非 UTC 时区需要在宿主应用中配置
+IANA 时区数据库。夏令时切换时，不存在的当地时间会被跳过，重复的时间只在第一次执行。
+
+**升级到 v0.11.0 时，PostgreSQL 和 SQLite 都需要迁移数据库。** 请在启动新版本前完成
+[数据库迁移](./guides/schedules.md#upgrade-an-existing-installation)，并在所有调度器升级后再启用 cron。
 
 ### 运维与可观测性
 
@@ -267,7 +272,7 @@ MIX_ENV=test iex -S mix run dev/observer_demo.exs
 
 ## 状态
 
-Continuum 当前为 **v0.10.0（1.0 之前）**。持久化引擎、确定性强制、工作流组合、
+Continuum 当前为 **v0.11.0（1.0 之前）**。持久化引擎、确定性强制、工作流组合、
 可观测性及集群能力面均已实现并有测试覆盖，包括崩溃恢复、租约隔离竞态以及基于
 属性的重放测试。1.0 之前 API 仍可能调整 —— 生产环境请固定到具体的 `0.x`
 版本。发布历史见 [`CHANGELOG.md`](./CHANGELOG.md)。

@@ -36,6 +36,20 @@ File.mkdir_p!(Path.dirname(database))
 
 Ecto.Migrator.run(Quickstart.Repo, [{1, Quickstart.Migration}], :up, all: true, log: false)
 
+# Preserve the history in quickstart files created before v0.11.
+columns = Quickstart.Repo.query!("PRAGMA table_info(continuum_recurring_schedules)").rows
+
+unless Enum.any?(columns, fn [_, name | _] -> name == "cron_expression" end) do
+  "Quickstart.CalendarMigration"
+  |> Mix.Tasks.Continuum.Gen.Migration.calendar_source()
+  |> Code.compile_string()
+
+  Ecto.Migrator.run(Quickstart.Repo, [{2, Quickstart.CalendarMigration}], :up,
+    all: true,
+    log: false
+  )
+end
+
 children =
   Continuum.children(
     name: :quickstart,

@@ -91,7 +91,10 @@ per-run result payloads.
   `"observer"` when the host supplies no identity. The same restrictions
   as `Continuum.ActivityOperations.retry/2` apply.
 * Open `/continuum/schedules` for recurring definitions and the next 25
-  pending starts. Pause or resume a definition in the selected namespace.
+  pending starts. Each definition shows an interval or a local cron rule
+  and time zone. The next occurrence is shown in UTC. If timezone data
+  becomes unavailable, restore it on every node before resuming the rule.
+  Pause or resume a definition in the selected namespace.
   Already queued work keeps its current state. Preview a historical UTC
   range of up to 100 slots. The UI never queues backfills. Use
   `Continuum.Schedules.backfill/4` to commit a reviewed range.

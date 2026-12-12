@@ -1,6 +1,6 @@
 defmodule Continuum.RecurringSchedules do
   @moduledoc """
-  UTC interval schedule definitions, separate from their one-shot occurrences.
+  UTC interval and calendar schedule definitions, separate from their one-shot occurrences.
 
   Definitions pin a workflow version and input. The existing schedule runner
   atomically advances each definition's cursor while inserting uniquely named
@@ -10,6 +10,7 @@ defmodule Continuum.RecurringSchedules do
 
   import Ecto.Query
   alias Continuum.{DurableTerm, Page, Runtime.Instance, Runtime.SQL}
+  alias Continuum.RecurringSchedules.Cron
   alias Continuum.Runtime.NamespacePrecondition
   alias Continuum.Schema.{RecurringSchedule, Run, Schedule}
 
@@ -17,8 +18,8 @@ defmodule Continuum.RecurringSchedules do
   Creates an interval definition and returns its ID.
 
   `every_ms` must be at least 1,000. `:starts_at` is an optional UTC DateTime;
-  its default is one interval from now. Calendar/cron and non-UTC zones are
-  not supported: intervals measure elapsed milliseconds and have no DST rules.
+  its default is one interval from now. Intervals measure elapsed milliseconds
+  and have no DST rules. Use `Continuum.schedule_cron/4` for calendar schedules.
 
   Required options:
 
@@ -40,8 +41,21 @@ defmodule Continuum.RecurringSchedules do
   """
   @spec create(module(), term(), pos_integer(), keyword()) :: {:ok, binary()} | {:error, term()}
   def create(workflow, input, every_ms, opts \\ []) do
+    if is_integer(every_ms) and every_ms >= 1_000 do
+      create_definition(workflow, input, {:interval, every_ms}, opts)
+    else
+      {:error, :invalid_interval}
+    end
+  end
+
+  @doc false
+  def cron(workflow, input, expression, opts) do
+    create_definition(workflow, input, {:cron, expression}, opts)
+  end
+
+  defp create_definition(workflow, input, rule, opts) do
     with {:ok, instance} <- repo_instance(opts),
-         {:ok, settings} <- settings(every_ms, opts),
+         {:ok, settings} <- settings(rule, opts),
          :ok <- DurableTerm.validate(input, :schedule_input),
          {:ok, metadata} <- Continuum.VersionRegistry.ensure_registered(workflow, instance),
          {:ok, attributes} <- attributes(Keyword.get(opts, :attributes, %{})) do
@@ -146,13 +160,37 @@ defmodule Continuum.RecurringSchedules do
   def materialize(_instance, budget), do: {:error, {:invalid_batch_size, budget}}
 
   defp materialize_definition(repo, definition, now, budget) do
+    query = from(s in RecurringSchedule, where: s.id == ^definition.id)
+
+    case due_slots(definition, now, budget) do
+      {:ok, slots, next} ->
+        Enum.each(slots, fn at ->
+          skipped? = definition.overlap_policy == "skip" and outstanding?(repo, definition.id)
+          insert_occurrence(repo, definition, at, now, skipped?)
+        end)
+
+        repo.update_all(query, set: [next_occurrence_at: next, last_error: nil])
+        length(slots)
+
+      {:error, reason} ->
+        # A node missing timezone data must leave the cursor intact and allow
+        # healthy schedules to proceed. Resume after restoring the database.
+        repo.update_all(query, set: [state: "paused", last_error: inspect(reason)])
+        0
+    end
+  end
+
+  defp due_slots(%{cron_expression: expression} = definition, now, budget)
+       when is_binary(expression), do: Cron.due(definition, now, budget)
+
+  defp due_slots(definition, now, budget) do
     due_count =
       div(DateTime.diff(now, definition.next_occurrence_at, :millisecond), definition.every_ms) +
         1
 
     {first, count} =
       if definition.missed_policy == "skip" do
-        {DateTime.add(
+        {SQL.add_utc(
            definition.next_occurrence_at,
            (due_count - 1) * definition.every_ms,
            :millisecond
@@ -161,18 +199,11 @@ defmodule Continuum.RecurringSchedules do
         {definition.next_occurrence_at, min(due_count, min(budget, definition.max_catch_up))}
       end
 
-    Enum.each(0..(count - 1), fn index ->
-      at = DateTime.add(first, index * definition.every_ms, :millisecond)
-      skipped? = definition.overlap_policy == "skip" and outstanding?(repo, definition.id)
+    slots =
+      for index <- 0..(count - 1),
+          do: SQL.add_utc(first, index * definition.every_ms, :millisecond)
 
-      insert_occurrence(repo, definition, at, now, skipped?)
-    end)
-
-    repo.update_all(from(s in RecurringSchedule, where: s.id == ^definition.id),
-      set: [next_occurrence_at: DateTime.add(first, count * definition.every_ms, :millisecond)]
-    )
-
-    count
+    {:ok, slots, SQL.add_utc(first, count * definition.every_ms, :millisecond)}
   end
 
   @doc false
@@ -219,16 +250,13 @@ defmodule Continuum.RecurringSchedules do
     )
   end
 
-  defp settings(every_ms, opts) do
+  defp settings(rule, opts) do
     overlap = Keyword.get(opts, :overlap)
     missed = Keyword.get(opts, :missed)
     max_catch_up = Keyword.get(opts, :max_catch_up, 10)
     namespace = Keyword.get(opts, :namespace, "default")
 
     cond do
-      not is_integer(every_ms) or every_ms < 1_000 ->
-        {:error, :invalid_interval}
-
       overlap not in [:allow, :skip] ->
         {:error, :invalid_overlap_policy}
 
@@ -242,30 +270,47 @@ defmodule Continuum.RecurringSchedules do
         {:error, :invalid_namespace}
 
       true ->
-        settings_with_start(every_ms, overlap, missed, max_catch_up, namespace, opts)
+        with {:ok, timing} <- timing(rule, opts) do
+          {:ok,
+           Map.merge(timing, %{
+             overlap_policy: Atom.to_string(overlap),
+             missed_policy: Atom.to_string(missed),
+             max_catch_up: max_catch_up,
+             namespace: namespace
+           })}
+        end
     end
   end
 
-  defp settings_with_start(every_ms, overlap, missed, max_catch_up, namespace, opts) do
-    starts_at =
-      Keyword.get_lazy(opts, :starts_at, fn ->
-        DateTime.add(DateTime.utc_now(), every_ms, :millisecond)
-      end)
+  defp timing({:interval, every_ms}, opts) do
+    default = fn -> SQL.add_utc(DateTime.utc_now(), every_ms, :millisecond) end
 
-    case starts_at do
-      %DateTime{time_zone: "Etc/UTC", utc_offset: 0, std_offset: 0} ->
-        {:ok,
-         %{
-           every_ms: every_ms,
-           overlap_policy: Atom.to_string(overlap),
-           missed_policy: Atom.to_string(missed),
-           max_catch_up: max_catch_up,
-           next_occurrence_at: SQL.usec(starts_at),
-           namespace: namespace
-         }}
+    with {:ok, at} <- start_at(opts, default) do
+      {:ok, %{every_ms: every_ms, next_occurrence_at: at}}
+    end
+  end
 
-      _ ->
-        {:error, :utc_start_required}
+  defp timing({:cron, expression}, opts) do
+    zone = Keyword.get(opts, :time_zone, "Etc/UTC")
+
+    with {:ok, at} <- start_at(opts, &DateTime.utc_now/0),
+         {:ok, first} <- Cron.first(expression, zone, at) do
+      # Existing schemas require a positive interval. Store the resolution
+      # for compatibility and expose every_ms only for interval definitions.
+      {:ok,
+       %{
+         every_ms: 60_000,
+         cron_expression: expression,
+         time_zone: zone,
+         next_occurrence_at: first
+       }}
+    end
+  end
+
+  defp start_at(opts, default) do
+    case Keyword.get_lazy(opts, :starts_at, default) do
+      %DateTime{time_zone: "Etc/UTC", utc_offset: 0, std_offset: 0} = at -> {:ok, SQL.usec(at)}
+      _ -> {:error, :utc_start_required}
     end
   end
 
@@ -279,6 +324,7 @@ defmodule Continuum.RecurringSchedules do
     row
     |> Map.from_struct()
     |> Map.delete(:__meta__)
+    |> Map.put(:every_ms, if(is_nil(row.cron_expression), do: row.every_ms))
     |> Map.update!(:input, &DurableTerm.decode!/1)
   end
 

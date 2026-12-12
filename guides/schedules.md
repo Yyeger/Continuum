@@ -93,6 +93,96 @@ They make the overall report `:degraded` until acknowledged, the same as an
 activity dead letter. Deploy the missing version and create a new schedule; a
 terminal schedule is never retried automatically.
 
+## Upgrade an existing installation
+
+Run the v0.11 schema migration on **both PostgreSQL and SQLite** before starting
+the updated runtime. For example, from v0.10.0 run
+
+```bash
+mix continuum.gen.migration --from 0.10.0 --repo MyApp.Repo
+mix ecto.migrate
+```
+
+Substitute your installed version if upgrading from v0.9.0 through v0.9.6
+or from v0.8.5 on PostgreSQL.
+A fresh schema and the PostgreSQL `--from 0.8.1` generator include these
+columns already. Existing interval definitions keep their exact UTC cursors
+and cadence. The migration adds the cron expression, time zone and generation
+error to each definition. Workflow journals and snapshots remain unchanged.
+
+**Upgrade all schedule runners before creating cron definitions.** Older
+runners read only the legacy interval column and would treat a calendar rule
+as a one-minute interval. Before rolling back, stop schedule writers and runners.
+The calendar upgrade refuses to remove the new fields while any calendar
+definitions exist, including paused definitions.
+
+## Calendar schedules
+
+To send an invoice at 09:00 on the first day of each month in Rome, use
+
+```elixir
+{:ok, definition_id} =
+  Continuum.schedule_cron(MyApp.Invoice, %{account: "A123"}, "0 9 1 * *",
+    time_zone: "Europe/Rome",
+    overlap: :skip,
+    missed: :catch_up,
+    max_catch_up: 5,
+    namespace: "billing"
+  )
+```
+
+The `:time_zone` default is `"Etc/UTC"`. For other zones, configure a
+`Calendar.TimeZoneDatabase` with IANA data in the host app. For example,
+add `{:time_zone_info, "~> 0.7.15"}` to the host's dependencies and set
+
+```elixir
+config :elixir, :time_zone_database, TimeZoneInfo.TimeZoneDatabase
+```
+
+Use the same timezone database and release on every node. The optional
+`:starts_at` is an inclusive **UTC** lower bound and defaults to now. The
+first matching local minute at or after that instant becomes the cursor.
+`Continuum.Schedules.get_recurring/2` returns the expression, time zone and
+next UTC occurrence. Calendar definitions expose `every_ms: nil`.
+
+### Expression format
+
+The five fields are minute (0–59), hour (0–23), day of month (1–31), month
+(1–12) and day of week (0–7, Sunday is 0 or 7). Use numeric values or
+three-letter English month and weekday names. Each field accepts `*`,
+comma-separated lists, ascending ranges such as `MON-FRI` and positive
+steps such as `*/15` and `9-17/2`. When both day fields differ from `*`,
+a match in either field is sufficient. For example, `0 9 1 * MON` runs on
+Mondays and on the first of each month, once when both match.
+
+Expressions are limited to 512 bytes. Search checks at most 4,392 days in
+either direction, enough to span non-leap centuries. Invalid syntax and
+impossible dates return `:invalid_cron_expression` and `:no_cron_occurrence`
+respectively in an error tuple.
+
+### Clock changes and occurrence identity
+
+- **Skipped local minutes** generate no occurrence. In Rome, a rule for
+  02:30 skips the spring transition date when clocks advance to 03:00.
+- **Repeated local minutes** run once at the earlier UTC instant. On October
+  27, 2024 in Rome, 02:30 runs at 00:30 UTC and has no second occurrence at
+  01:30 UTC. This rule also applies during catch-up and historical backfills.
+- **Timezone data updates** leave stored occurrences and the committed next
+  UTC cursor unchanged. Subsequent matches use the currently configured
+  rules. Backfills also calculate slots with current rules. An offset revision
+  can therefore give a historical wall time a new UTC identity. Preview the
+  range before executing it.
+- **Missing timezone data** prevents creation. If a node later loses a zone,
+  it pauses affected definitions and records `last_error`, preserving the
+  cursor. Restore timezone support on all nodes and resume the definition.
+- **Downtime and overlap** use the same required policies and budgets as
+  interval scheduling. Each occurrence is unique by definition ID and UTC
+  instant. Coalescing chooses the latest due instant directly. Overlap skips
+  record the UTC slot and consume the same budget as queued work.
+
+Create schedules from your application or an activity, outside replayable
+workflow code.
+
 ## Recurring UTC intervals
 
 ```elixir
@@ -111,8 +201,8 @@ terminal schedule is never retried automatically.
 ```
 
 Intervals measure elapsed milliseconds (minimum one second). The optional first
-occurrence defaults to one interval from now. Only UTC DateTimes are accepted;
-calendar/cron expressions, local timezones, and DST are not supported.
+occurrence defaults to one interval from now. Only UTC DateTimes are accepted.
+An interval ignores local clock changes and daylight saving time.
 
 Both policies are required, so behavior after downtime is a deliberate choice:
 
@@ -149,11 +239,7 @@ continuation. Limits are 1–100 and pages are ordered by stable row ID. Definit
 and occurrence inspection retains database state/policy strings; the existing
 `Schedules.get/2` returns its documented atom state for individual occurrences.
 
-Existing 0.8.1 installations must apply the schema upgrade before starting the
-updated runtime: `mix continuum.gen.migration --from 0.8.1 --repo MyApp.Repo`,
-then `mix ecto.migrate`. Fresh installs receive this schema in the full generator.
-
-## Backfill missed intervals
+## Backfill missed occurrences
 
 A nightly reconciliation with `missed: :skip` coalesces missed intervals after
 downtime. To run historical slots explicitly, preview the inclusive UTC range,
@@ -173,11 +259,12 @@ Enum.map(slots, &{&1.occurrence_at, &1.status})
   Schedules.backfill(definition_id, first, last, [execute: true] ++ opts)
 ```
 
-Each request covers at most 100 interval slots. Split larger ranges into
+Each request covers at most 100 interval or cron slots. Split larger ranges into
 smaller requests. The last timestamp must be at or before now and strictly
 before the definition's next occurrence. The interval grid extends backward
 from that cursor, including dates before definition creation if requested.
-An empty range between two slots yields an empty list.
+Calendar definitions use their current local rule and timezone database for
+the same inclusive UTC range. An empty range between two slots yields an empty list.
 
 Execution checks the current rows again and commits the batch atomically.
 An existing slot in any state returns `:existing`. Missing slots become

@@ -3,6 +3,7 @@ defmodule Continuum.RecurringSchedules.Backfill do
 
   import Ecto.Query
   alias Continuum.RecurringSchedules
+  alias Continuum.RecurringSchedules.Cron
   alias Continuum.Runtime.{Instance, NamespacePrecondition, SQL}
   alias Continuum.Schema.{RecurringSchedule, Schedule}
 
@@ -43,20 +44,36 @@ defmodule Continuum.RecurringSchedules.Backfill do
            DateTime.compare(until_at, definition.next_occurrence_at) != :lt,
          do: repo.rollback(:range_not_historical)
 
-      step = definition.every_ms * 1_000
-      # Anchor to the stored microsecond grid, even when range endpoints fall
-      # between slots. Check the budget before building a list or writing rows.
-      offset = rem(DateTime.diff(definition.next_occurrence_at, from_at, :microsecond), step)
-      span = DateTime.diff(until_at, from_at, :microsecond) - offset
-      count = if span < 0, do: 0, else: div(span, step) + 1
-      if count > 100, do: repo.rollback(:too_many_occurrences)
-
       slots =
-        for i <- 0..(count - 1)//1, do: DateTime.add(from_at, offset + i * step, :microsecond)
+        case historical_slots(definition, from_at, until_at) do
+          {:ok, slots} -> slots
+          {:error, reason} -> repo.rollback(reason)
+        end
 
       entries = fill_slots(repo, definition, slots, now, execute)
       %{mode: if(execute, do: :executed, else: :preview), entries: entries}
     end)
+  end
+
+  defp historical_slots(%{cron_expression: expression} = definition, from_at, until_at)
+       when is_binary(expression), do: Cron.between(definition, from_at, until_at)
+
+  defp historical_slots(definition, from_at, until_at) do
+    step = definition.every_ms * 1_000
+    # Anchor to the stored microsecond grid, even when range endpoints fall
+    # between slots. Check the budget before building a list or writing rows.
+    offset = rem(DateTime.diff(definition.next_occurrence_at, from_at, :microsecond), step)
+    span = DateTime.diff(until_at, from_at, :microsecond) - offset
+    count = if span < 0, do: 0, else: div(span, step) + 1
+
+    if count > 100 do
+      {:error, :too_many_occurrences}
+    else
+      slots =
+        for i <- 0..(count - 1)//1, do: SQL.add_utc(from_at, offset + i * step, :microsecond)
+
+      {:ok, slots}
+    end
   end
 
   defp fill_slots(_repo, _definition, [], _now, _execute), do: []

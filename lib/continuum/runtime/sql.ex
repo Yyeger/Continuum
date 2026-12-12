@@ -155,6 +155,11 @@ defmodule Continuum.Runtime.SQL do
   @spec utc_now() :: DateTime.t()
   def utc_now, do: DateTime.utc_now() |> usec()
 
+  # UTC arithmetic must remain available when a host timezone provider is down.
+  @doc false
+  def add_utc(%DateTime{time_zone: "Etc/UTC"} = at, amount, unit),
+    do: DateTime.add(at, amount, unit, Calendar.UTCOnlyTimeZoneDatabase)
+
   @doc """
   Encode a timestamp as a raw-query parameter.
 

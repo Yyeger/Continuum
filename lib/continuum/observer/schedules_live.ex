@@ -96,7 +96,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
         <header class="co-header">
           <div>
             <h1>Schedules</h1>
-            <p>All times in UTC</p>
+            <p>Start times are shown in UTC. Cron rules use the listed time zone.</p>
           </div>
           <.namespace_selector namespace={@namespace} namespaces={@namespaces} />
           <button phx-click="refresh" class="co-secondary">Refresh</button>
@@ -108,7 +108,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
             <article :for={item <- @schedules.definitions} class="co-definition" id={"co-definition-#{item.id}"}>
               <header class="co-header">
                 <div>
-                  <h3>{String.trim_leading(item.workflow, "Elixir.")}</h3>
+                  <h3>{workflow_name(item.workflow)}</h3>
                   <code>{item.id}</code>
                 </div>
                 <span>{item.state}</span>
@@ -116,11 +116,14 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
                 <button :if={!@scope.read_only && item.state == "paused"} phx-click="resume" phx-value-id={item.id}>Resume</button>
               </header>
               <div class="co-grid">
-                <div><span>Interval</span>{item.every_ms} ms</div>
-                <div><span>Next occurrence</span><.timestamp value={item.next_occurrence_at} /></div>
-                <div><span>Overlap</span>{item.overlap_policy}</div>
-                <div><span>Missed occurrences</span>{item.missed_policy}</div>
+                <div :if={is_nil(item.cron_expression)}><span>Interval</span>{item.every_ms} ms</div>
+                <div :if={item.cron_expression}><span>Cron</span><code>{item.cron_expression}</code></div>
+                <div :if={item.cron_expression}><span>Time zone</span>{item.time_zone}</div>
+                <div class={item.cron_expression && "co-calendar-next"}><span>Next occurrence</span><.timestamp value={item.next_occurrence_at} /></div>
+                <div><span>Overlap</span>{String.capitalize(item.overlap_policy)}</div>
+                <div><span>Missed occurrences</span>{if item.missed_policy == "catch_up", do: "Catch up", else: "Run latest"}</div>
               </div>
+              <p :if={item.last_error} class="co-alert" role="alert">Last schedule error: {item.last_error}</p>
               <details open={match?({id, _} when id == item.id, @preview)}>
                 <summary>Preview a backfill</summary>
                 <p>Choose a past range of up to 100 occurrences. Previewing leaves the schedule unchanged.</p>
@@ -168,6 +171,14 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
         <% end %>
       </main>
       """
+    end
+
+    # Let narrow screens wrap at module boundaries. Only the separator is HTML.
+    defp workflow_name(name) do
+      name
+      |> String.trim_leading("Elixir.")
+      |> String.split(".")
+      |> Enum.intersperse(Phoenix.HTML.raw(".<wbr>"))
     end
 
     # HTML datetime-local inputs omit seconds when they are zero.

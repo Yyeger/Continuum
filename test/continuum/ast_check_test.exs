@@ -15,6 +15,25 @@ defmodule Continuum.AstCheckTest do
       assert :ok == AstCheck.scan(ast)
     end
 
+    test "rejects direct scheduling and reading mutable calendar rules" do
+      ast =
+        quote do
+          Continuum.schedule_at(Invoice, input, at)
+          Continuum.schedule_cron(Invoice, input, "0 9 1 * *", opts)
+          Continuum.Schedules.cron(Invoice, input, "0 9 1 * *", opts)
+          Continuum.RecurringSchedules.Cron.first(expression, zone, at)
+        end
+
+      assert {:error, violations} = AstCheck.scan(ast)
+
+      assert Enum.map(violations, & &1.mfa) == [
+               {Continuum, :schedule_at},
+               {Continuum, :schedule_cron},
+               {Continuum.Schedules, :cron},
+               {Continuum.RecurringSchedules.Cron, :first}
+             ]
+    end
+
     test "rejects DateTime.utc_now/0 with a remediation hint" do
       ast =
         quote do

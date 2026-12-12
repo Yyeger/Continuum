@@ -186,6 +186,27 @@ defmodule Continuum.ObserverDashboardTest do
     assert Repo.aggregate(ActivityTask, :count) == 2
   end
 
+  test "calendar definitions show the local rule, zone and latest generation error" do
+    {:ok, id} =
+      Continuum.schedule_cron(Completed, "private input", "0 9 1 * *",
+        time_zone: "Etc/UTC",
+        namespace: "retail",
+        overlap: :skip,
+        missed: :skip
+      )
+
+    Repo.update_all(Continuum.Schema.RecurringSchedule,
+      set: [state: "paused", last_error: "time_zone_not_found"]
+    )
+
+    {:ok, view, _} = live(build_conn(), "/continuum/schedules?namespace=retail")
+    card = element(view, "#co-definition-#{id}") |> render()
+    assert card =~ "0 9 1 * *" and card =~ "Etc/UTC"
+    assert card =~ "Run latest"
+    assert card =~ "time_zone_not_found"
+    refute card =~ "60000 ms" or card =~ "private input"
+  end
+
   test "schedule inspection is scoped and pause, resume and preview obey host permissions" do
     id = definition("retail")
     hidden = definition("enterprise")

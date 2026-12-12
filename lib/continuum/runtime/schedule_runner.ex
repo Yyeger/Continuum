@@ -77,7 +77,7 @@ defmodule Continuum.Runtime.ScheduleRunner do
   # candidate subquery needs no row locks.
   defp claim_sqlite(instance, batch_size) do
     now = SQL.utc_now()
-    stale_before = DateTime.add(now, -@stale_claim_seconds, :second)
+    stale_before = SQL.add_utc(now, -@stale_claim_seconds, :second)
 
     sql = """
     UPDATE continuum_schedules
@@ -266,7 +266,7 @@ defmodule Continuum.Runtime.ScheduleRunner do
         from(s in Schedule, where: s.id == ^schedule.id and s.state == "starting"),
         set: [
           state: "scheduled",
-          scheduled_at: DateTime.utc_now() |> DateTime.add(backoff_ms, :millisecond),
+          scheduled_at: DateTime.utc_now() |> SQL.add_utc(backoff_ms, :millisecond),
           last_error: error
         ]
       )

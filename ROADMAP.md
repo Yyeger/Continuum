@@ -1,10 +1,10 @@
 # Continuum roadmap
 
-The current package version is **0.10.0**. See [mix.exs](mix.exs) and
+The current package version is **0.11.0**. See [mix.exs](mix.exs) and
 the [changelog](CHANGELOG.md) for release notes and verification.
-Milestones from v0.11.0 through v1.0.0 are proposals.
+The v1.0.0 milestone remains a proposal.
 
-## v0.9.4 — Reliability and developer experience
+## v0.9.4 (implemented) — Reliability and developer experience
 
 The following release checklist records the original findings and acceptance
 criteria. The fixes preserve v0.9.0 schemas and journal and snapshot formats.
@@ -124,19 +124,19 @@ safely do next?
 | Read-only mode | Let hosts disable mutations in the UI and on the server while retaining inspection and replay. | Medium |
 | Responsive layout and dark mode | Keep run details, timelines and controls usable on narrow screens and in both themes. | Small–medium |
 
-Keep authorization in the host application. Demonstrate the updated Observer
-in the README with fresh screenshots and a concise feature comparison.
+The host application controls authorization. The [README](README.md) shows
+the updated Observer and compares read-only and operator capabilities.
 
 ### v0.9.6 (implemented) — Operational reliability and onboarding
 
-- Add an opt-in activity heartbeat timeout so stalled work can be retried
-  before its overall deadline. Distinguish application progress from automatic
-  lease renewal. Verify that a timed-out attempt cannot commit a late result.
-- Explore `mix continuum.install` for guided setup and `mix continuum.doctor`
-  for checking schema, runtime configuration and missing workflow versions.
-- Add a SQLite quickstart requiring no external database service. Extend the
-  orders example to demonstrate payments, retries, compensation, scheduling
-  and recovery after a crash.
+- An opt-in activity heartbeat timeout retries stalled work before its
+  overall deadline. Automatic lease renewal does not count as progress.
+  Timed-out attempts cannot commit late results.
+- `mix continuum.install` guides setup. `mix continuum.doctor` checks the
+  schema, runtime configuration and missing workflow versions.
+- The [SQLite quickstart](guides/sqlite.md) runs without an external database.
+  The [orders demo](examples/continuum_example_orders/README.md) covers
+  payments, retries, compensation, scheduling and crash recovery.
 
 ### v0.10.0 (implemented) — Named read-only workflow queries
 
@@ -146,12 +146,13 @@ use the pinned workflow version and bound replay work. They give the same
 answer with or without a snapshot and cannot schedule effects or mutate
 history. See [issue #2](https://github.com/Yyeger/Continuum/issues/2).
 
-### v0.11.0 — Cron and timezone-aware schedules
+### v0.11.0 (implemented) — Cron and timezone-aware schedules
 
-Extend [interval scheduling](guides/schedules.md) with calendar rules, such
-as invoicing at 09:00 on the first day of each month in `Europe/Rome`.
-Define how skipped and repeated local times, timezone data changes, downtime
-and overlap affect occurrence identity. Keep existing UTC intervals stable.
+[Calendar schedules](guides/schedules.md#calendar-schedules) support rules
+such as invoicing at 09:00 on the first day of each month in `Europe/Rome`.
+Nonexistent local minutes are skipped and repeated minutes run once at the
+earlier instant. UTC occurrence IDs, committed cursors and interval cadence
+survive timezone data updates. Existing downtime and overlap policies apply.
 See [issue #1](https://github.com/Yyeger/Continuum/issues/1).
 
 ### v1.0.0 — Public API stability

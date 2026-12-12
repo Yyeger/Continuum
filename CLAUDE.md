@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Orientation for agents working on Continuum. Current package version: **0.10.0**.
+Orientation for agents working on Continuum. Current package version: **0.11.0**.
 The [changelog](CHANGELOG.md) records release verification and upgrade steps.
 
 [ROADMAP.md](ROADMAP.md) is the current scope record. Setup and verification
@@ -59,16 +59,19 @@ and do not recreate `CONTRIBUTING.md`.
   Keep schedule insertion and workflow-version registration on the caller's
   transaction connection. Dispatch starts after commit. Preserve idempotency
   reservations on duplicate workflow starts.
-- SQLite is a single-node backend (S1–S4 in ROADMAP.md). Clustering, event
-  partitions, and `--from` upgrade migrations stay PostgreSQL-only.
+- SQLite is a single-node backend (S1–S4 in ROADMAP.md). Clustering and event
+  partitions stay PostgreSQL-only. The v0.11 calendar upgrade supports both
+  backends from v0.9.x and v0.10.0.
 - `activity_map/3` uses complete scheduling windows. Preserve its manifest,
   input ordering, bounded pending work, and event/snapshot parity.
 - Recurring definitions pin workflow versions, even while paused. Preserve
   occurrence uniqueness. Regular generation advances the cursor atomically.
   Backfills leave it in place, default to preview, and check the namespace
-  and overlap policy before queuing missing slots. The v0.9.x patches use
-  the v0.9.0 schema. For an upgrade from v0.8.1, follow the migration steps
-  in the [scheduling guide](guides/schedules.md).
+  and overlap policy before queuing missing slots. Keep UTC intervals stable
+  across calendar changes. Apply the [schema upgrade](guides/schedules.md#upgrade-an-existing-installation)
+  before running v0.11 and upgrade every runner before enabling cron.
+- Named queries replay the pinned version and stop at unrecorded effects.
+  Keep answers transient and verify parity with snapshots disabled.
 - Observer replay must remain read-only, bounded, and redacted. Host apps own
   authorization through their HTTP pipeline and LiveView `on_mount` hooks.
 
@@ -86,6 +89,7 @@ mix credo --strict
 mix test
 mix test.cluster
 mix docs.check
+mix run examples/sqlite_quickstart.exs
 ```
 
 `mix test` creates and migrates the test database. SQLite tests run in the same

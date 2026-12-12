@@ -8,6 +8,8 @@ defmodule Mix.Tasks.Continuum.Gen.Migration do
       mix continuum.gen.migration --from 0.7.1
       mix continuum.gen.migration --from 0.7.2
       mix continuum.gen.migration --from 0.8.1
+      mix continuum.gen.migration --from 0.8.5
+      mix continuum.gen.migration --from 0.10.0
 
   Writes a single migration file under `priv/repo/migrations/` (or whatever
   is configured for your repo) that creates: `continuum_runs`,
@@ -19,8 +21,8 @@ defmodule Mix.Tasks.Continuum.Gen.Migration do
   When the repo uses `Ecto.Adapters.SQLite3`, the fresh migration creates the
   SQLite schema instead: a plain `continuum_events` table (SQLite has no
   partitions) and a `continuum_sequences` counter that replaces the lease-token
-  sequence. SQLite support has no earlier releases, so `--from` upgrades are
-  PostgreSQL-only. See the SQLite guide.
+  sequence. The calendar scheduling upgrade accepts `--from` versions 0.9.0
+  through 0.10.0 on both databases. Earlier upgrades are PostgreSQL-only.
   """
   use Mix.Task
 
@@ -51,6 +53,14 @@ defmodule Mix.Tasks.Continuum.Gen.Migration do
     Mix.shell().info("Created #{filename}")
   end
 
+  @calendar_upgrades ~w(0.9.0 0.9.1 0.9.2 0.9.3 0.9.4 0.9.5 0.9.6 0.10.0)
+
+  defp migration(dialect, version, repo)
+       when version in @calendar_upgrades or (dialect == :postgres and version == "0.8.5") do
+    name = "add_continuum_cron_schedules"
+    {name, calendar_source("#{inspect(repo)}.Migrations.#{camelize(name)}")}
+  end
+
   defp migration(:sqlite, nil, repo) do
     name = "create_continuum_tables"
     {name, sqlite_migration_source("#{inspect(repo)}.Migrations.#{camelize(name)}")}
@@ -59,7 +69,7 @@ defmodule Mix.Tasks.Continuum.Gen.Migration do
   defp migration(:sqlite, version, _repo) do
     Mix.raise(
       "Continuum upgrade migrations (--from #{version}) are PostgreSQL-only; " <>
-        "SQLite installations start from the current schema without --from"
+        "SQLite upgrades require 0.9.x or 0.10.0"
     )
   end
 
@@ -98,7 +108,7 @@ defmodule Mix.Tasks.Continuum.Gen.Migration do
   defp migration(version, _repo) do
     Mix.raise(
       "unsupported Continuum upgrade source #{inspect(version)}; " <>
-        "supported: 0.6.1, 0.6.4, 0.7.1, 0.7.2, 0.8.1"
+        "supported: 0.6.1, 0.6.4, 0.7.1, 0.7.2, 0.8.1, 0.8.5, 0.9.x, 0.10.0"
     )
   end
 
@@ -849,6 +859,36 @@ defmodule Mix.Tasks.Continuum.Gen.Migration do
     """
   end
 
+  @doc false
+  def calendar_source(module_name) do
+    """
+    defmodule #{module_name} do
+      use Ecto.Migration
+
+      def up do
+        execute "ALTER TABLE continuum_recurring_schedules ADD COLUMN cron_expression TEXT"
+        execute "ALTER TABLE continuum_recurring_schedules ADD COLUMN time_zone TEXT NOT NULL DEFAULT 'Etc/UTC'"
+        execute "ALTER TABLE continuum_recurring_schedules ADD COLUMN last_error TEXT"
+      end
+
+      def down do
+        # Prevent old runtimes from treating cron definitions as minute intervals.
+        if repo().__adapter__() == Ecto.Adapters.Postgres do
+          repo().query!("LOCK TABLE continuum_recurring_schedules IN ACCESS EXCLUSIVE MODE")
+        end
+
+        if repo().query!("SELECT 1 FROM continuum_recurring_schedules WHERE cron_expression IS NOT NULL LIMIT 1").rows != [] do
+          raise "Cannot remove cron support while calendar definitions exist"
+        end
+
+        execute "ALTER TABLE continuum_recurring_schedules DROP COLUMN last_error"
+        execute "ALTER TABLE continuum_recurring_schedules DROP COLUMN time_zone"
+        execute "ALTER TABLE continuum_recurring_schedules DROP COLUMN cron_expression"
+      end
+    end
+    """
+  end
+
   defp recurring_source(module_name) do
     """
     defmodule #{module_name} do
@@ -874,6 +914,9 @@ defmodule Mix.Tasks.Continuum.Gen.Migration do
       add :attributes, :map, null: false, default: %{}
       add :trace_context, :bytea
       add :every_ms, :bigint, null: false
+      add :cron_expression, :text
+      add :time_zone, :text, null: false, default: "Etc/UTC"
+      add :last_error, :text
       add :next_occurrence_at, :utc_datetime_usec, null: false
       add :overlap_policy, :text, null: false
       add :missed_policy, :text, null: false
@@ -1017,6 +1060,9 @@ defmodule Mix.Tasks.Continuum.Gen.Migration do
       attributes TEXT NOT NULL DEFAULT '{}',
       trace_context BLOB,
       every_ms INTEGER NOT NULL,
+      cron_expression TEXT,
+      time_zone TEXT NOT NULL DEFAULT 'Etc/UTC',
+      last_error TEXT,
       next_occurrence_at TEXT NOT NULL,
       overlap_policy TEXT NOT NULL,
       missed_policy TEXT NOT NULL,

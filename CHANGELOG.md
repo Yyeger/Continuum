@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.11.0 — 2026-12-12 — Cron and timezone-aware schedules
+
+- Use `Continuum.schedule_cron/4` for five-field calendar rules. Non-UTC
+  schedules use the host's IANA timezone database. Missing local minutes
+  are skipped and repeated minutes run once at the earlier UTC instant.
+- Keep UTC intervals and existing cursors unchanged. Cron uses the same
+  overlap, downtime, uniqueness and backfill rules. Observer shows the
+  expression, timezone, next UTC occurrence and any generation error.
+- **Upgrade PostgreSQL and SQLite before starting the new runtime.** From
+  v0.10.0, run `mix continuum.gen.migration --from 0.10.0 --repo MyApp.Repo`
+  then `mix ecto.migrate`. Substitute your installed version for v0.9.x.
+  Upgrade all runners before enabling cron. See the [scheduling guide](guides/schedules.md#upgrade-an-existing-installation)
+  for rollout and rollback details.
+
+On PostgreSQL 18 and SQLite, all 840 checks passed with seeds 0, 1, 42,
+100, 1000 and 99999 and in paranoid replay mode. All nine cluster tests
+passed separately. Upgrade and rollback checks preserved interval cursors
+from v0.8.5 on PostgreSQL and from v0.9.0 and v0.10.0 on both databases.
+The fresh orders installation passed two smoke runs and the recovery demo.
+Both lockfiles and the minimum and latest unlocked dependencies passed
+Hex audit. The downstream project, SQLite quickstart and package checks passed.
+
 ## v0.10.0 — 2026-12-12 — Named workflow queries
 
 - Publish a deterministic business value with `set_query/2` and read it with

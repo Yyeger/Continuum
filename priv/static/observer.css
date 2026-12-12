@@ -158,6 +158,7 @@
 .co-event header code { color: var(--muted); }
 .co-payload, .co-preview, .co-definition { background: var(--surface); border-radius: 6px; padding: 8px 14px; font-size: 14px; }
 .co-definition { padding: 20px; margin-bottom: 14px; }
+.co-definition .co-grid { grid-template-columns: repeat(auto-fit, minmax(min(184px, 100%), 1fr)); }
 .co-definition input { display: block; }
 .co-definition .co-toolbar { align-items: flex-end; }
 .co-attempt { padding: 6px 14px; }
@@ -176,7 +177,8 @@
   #co-counts { grid-template-columns: repeat(auto-fit, minmax(min(108px, 100%), 1fr)); }
   #co-counts button { padding: 10px; }
   #co-counts strong { font-size: 21px; }
-  .co-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .co-grid, .co-definition .co-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .co-calendar-next { grid-column: 1 / -1; }
   .co-shell .co-table:not(.co-runs) { display: block; overflow-x: auto; }
   .co-runs, .co-runs tbody, .co-runs tr { display: block; }
   .co-runs caption { display: block; }

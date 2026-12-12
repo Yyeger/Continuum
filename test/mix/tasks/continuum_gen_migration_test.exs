@@ -51,6 +51,8 @@ defmodule Mix.Tasks.Continuum.Gen.MigrationTest do
       assert source =~ "create table(:continuum_activity_attempts"
       assert source =~ "create table(:continuum_activity_operations"
       assert source =~ "create table(:continuum_recurring_schedules"
+      assert source =~ "add :cron_expression, :text"
+      assert source =~ ~s(add :time_zone, :text, null: false, default: "Etc/UTC")
       assert source =~ "continuum_schedule_occurrence_idx"
     end)
   end
@@ -67,12 +69,34 @@ defmodule Mix.Tasks.Continuum.Gen.MigrationTest do
       [path] = Path.wildcard("priv/test_repo/migrations/*_add_continuum_recurring_schedules.exs")
       source = File.read!(path)
       assert source =~ "create table(:continuum_recurring_schedules"
+      assert source =~ "add :cron_expression, :text"
+      assert source =~ ~s(add :time_zone, :text, null: false, default: "Etc/UTC")
       assert source =~ "continuum_recurring_contract"
       assert source =~ "continuum_schedule_occurrence_idx"
       assert source =~ "drop table(:continuum_recurring_schedules)"
       assert source =~ "remove :recurring_schedule_id"
       assert {:ok, _ast} = Code.string_to_quoted(source)
     end)
+  end
+
+  test "upgrades existing interval definitions without recreating the table" do
+    for repo <- [Continuum.Test.Repo, Continuum.Test.SQLiteRepo],
+        version <- ["0.8.5", "0.9.0", "0.9.6", "0.10.0"],
+        version != "0.8.5" or repo == Continuum.Test.Repo do
+      in_tmp(fn ->
+        Mix.Task.rerun("continuum.gen.migration", ["--repo", inspect(repo), "--from", version])
+
+        [path] = Path.wildcard("priv/*/migrations/*_add_continuum_cron_schedules.exs")
+        source = File.read!(path)
+        refute source =~ "create table"
+        assert source =~ "ADD COLUMN cron_expression TEXT"
+        assert source =~ "ADD COLUMN time_zone TEXT NOT NULL DEFAULT 'Etc/UTC'"
+        assert source =~ "ADD COLUMN last_error TEXT"
+        assert source =~ "DROP COLUMN cron_expression"
+        assert source =~ "Cannot remove cron support"
+        assert {:ok, _ast} = Code.string_to_quoted(source)
+      end)
+    end
   end
 
   test "generates the complete v0.6.1 to v0.6.2 upgrade" do

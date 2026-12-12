@@ -38,6 +38,8 @@ defmodule Continuum.SQLite.SchemaTest do
       assert source =~ "continuum_runs_ingress_key_idx"
       assert source =~ "continuum_signals_delivery_key_idx"
       assert source =~ "CONSTRAINT continuum_recurring_contract CHECK"
+      assert source =~ "cron_expression TEXT"
+      assert source =~ "time_zone TEXT NOT NULL DEFAULT 'Etc/UTC'"
       refute source =~ "PARTITION"
       refute source =~ "SEQUENCE"
       refute source =~ "USING gin"
@@ -55,6 +57,49 @@ defmodule Continuum.SQLite.SchemaTest do
         ])
       end)
     end
+  end
+
+  test "upgrading an existing SQLite interval leaves its cursor unchanged" do
+    in_tmp(fn ->
+      Mix.Task.rerun("continuum.gen.migration", [
+        "--repo",
+        "Continuum.Test.SQLiteRepo",
+        "--from",
+        "0.10.0"
+      ])
+
+      [path] = Path.wildcard("priv/repo/migrations/*_add_continuum_cron_schedules.exs")
+      [{migration, _}] = Code.compile_file(path)
+      {:ok, pid} = SQLiteRepo.start_link(name: nil, database: "upgrade.db", pool_size: 1)
+
+      try do
+        SQLiteRepo.put_dynamic_repo(pid)
+
+        SQLiteRepo.query!(
+          "CREATE TABLE continuum_recurring_schedules (every_ms INTEGER, next_occurrence_at TEXT)"
+        )
+
+        SQLiteRepo.query!(
+          "INSERT INTO continuum_recurring_schedules VALUES (1500, '2026-01-01T00:00:00.123456Z')"
+        )
+
+        opts = [all: true, dynamic_repo: pid, log: false]
+        assert [1] = Ecto.Migrator.run(SQLiteRepo, [{1, migration}], :up, opts)
+
+        assert [[1500, "2026-01-01T00:00:00.123456Z", nil, "Etc/UTC", nil]] =
+                 SQLiteRepo.query!("SELECT * FROM continuum_recurring_schedules").rows
+
+        assert [1] = Ecto.Migrator.run(SQLiteRepo, [{1, migration}], :down, opts)
+
+        assert [[1500, "2026-01-01T00:00:00.123456Z"]] =
+                 SQLiteRepo.query!("SELECT * FROM continuum_recurring_schedules").rows
+      after
+        SQLiteRepo.put_dynamic_repo(SQLiteRepo)
+        GenServer.stop(pid)
+        :code.purge(migration)
+        :code.delete(migration)
+      end
+    end)
   end
 
   test "the generated migration migrates up and down on a fresh database" do

@@ -25,8 +25,9 @@ mix run examples/sqlite_quickstart.exs
 
 The [script](https://github.com/Yyeger/Continuum/blob/main/examples/sqlite_quickstart.exs)
 creates a SQLite repo, applies the generated schema, starts a named runtime,
-signals a review and waits for the approved result. Run it again to add
-another review to `tmp/quickstart.sqlite3`.
+queries the pending review, sends an approval and checks the updated answer.
+Run it again to add another review to `tmp/quickstart.sqlite3`. The script
+also upgrades quickstart files created by v0.9.6 or v0.10.0.
 
 ## Install
 
@@ -35,7 +36,7 @@ Add the adapter next to Continuum:
 ```elixir
 def deps do
   [
-    {:continuum, "~> 0.10.0"},
+    {:continuum, "~> 0.11.0"},
     {:ecto_sqlite3, "~> 0.25"}
   ]
 end
@@ -110,8 +111,9 @@ mix ecto.migrate
 The generator detects the SQLite adapter and writes the SQLite schema: the
 same tables and partial indexes, a single `continuum_events` table, and a
 `continuum_sequences` counter in place of the PostgreSQL lease-token sequence.
-SQLite support starts with the current schema, so the `--from` upgrade
-migrations are PostgreSQL-only.
+For an existing SQLite installation on v0.9.x or v0.10.0, use the
+[calendar schedule upgrade](schedules.md#upgrade-an-existing-installation)
+before starting the v0.11 runtime.
 
 ## How the runtime adapts
 

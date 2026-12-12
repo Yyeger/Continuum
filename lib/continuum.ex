@@ -16,6 +16,8 @@ defmodule Continuum do
     * `drain/1`, `readiness/1`, `ready?/1`, and `drained?/1` — deployment lifecycle
     * `start/3` — start a new workflow run
     * `schedule_at/4` — durably schedule a one-shot workflow run
+    * `schedule_every/4` — repeat work at a fixed UTC interval
+    * `schedule_cron/4` — run work at local calendar times in a named time zone
     * `signal/3` — deliver an external signal to a running workflow
     * `cancel/2` — cancel a running workflow
     * `await/2` — block until a workflow completes (test/synchronous use)
@@ -264,6 +266,20 @@ defmodule Continuum do
           {:ok, binary()} | {:error, term()}
   def schedule_every(workflow_module, input, every_ms, opts \\ []),
     do: Continuum.Schedules.every(workflow_module, input, every_ms, opts)
+
+  @doc """
+  Creates a durable five-field cron schedule in a named time zone.
+
+      Continuum.schedule_cron(MyApp.Invoice, %{}, "0 9 1 * *",
+        time_zone: "Europe/Rome", overlap: :skip, missed: :catch_up)
+
+  See `Continuum.Schedules.cron/4` for calendar rules and downtime behavior.
+  """
+  @doc since: "0.11.0"
+  @spec schedule_cron(workflow_module(), input(), String.t(), keyword()) ::
+          {:ok, binary()} | {:error, term()}
+  def schedule_cron(workflow_module, input, expression, opts \\ []),
+    do: Continuum.Schedules.cron(workflow_module, input, expression, opts)
 
   @doc """
   Deliver a signal to a running workflow. Signal payloads must not contain

@@ -1,7 +1,7 @@
 defmodule Continuum.MixProject do
   use Mix.Project
 
-  @version "0.10.0"
+  @version "0.11.0"
   @source_url "https://github.com/Yyeger/Continuum"
 
   def project do
@@ -47,6 +47,7 @@ defmodule Continuum.MixProject do
       {:phoenix_live_view, dependency_version(">= 1.2.16 and < 2.0.0", "1.2.16"), optional: true},
       {:oban, dependency_version("~> 2.20", "2.20.0"), optional: true},
       {:bandit, dependency_version("~> 1.15", "1.15.0"), only: [:dev, :test], optional: true},
+      {:time_zone_info, dependency_version("~> 0.7.15", "0.7.15"), only: :test},
       {:lazy_html, dependency_version(">= 0.1.13", "0.1.13"), only: :test},
       {:stream_data, dependency_version("~> 1.1", "1.1.0"), only: [:dev, :test]},
       {:ex_doc, "~> 0.34", only: :dev, runtime: false},

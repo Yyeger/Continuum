@@ -87,6 +87,9 @@ defmodule Continuum.Observer.Dashboard do
             :workflow,
             :state,
             :every_ms,
+            :cron_expression,
+            :time_zone,
+            :last_error,
             :next_occurrence_at,
             :overlap_policy,
             :missed_policy

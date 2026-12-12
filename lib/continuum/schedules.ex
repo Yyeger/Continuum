@@ -1,6 +1,6 @@
 defmodule Continuum.Schedules do
   @moduledoc """
-  Durable one-shot and UTC interval workflow scheduling.
+  Durable one-shot, UTC interval and calendar workflow scheduling.
 
   Schedules preallocate a stable run ID. A runner may retry across any crash
   window, but the same scheduled occurrence can create at most one run.
@@ -24,6 +24,22 @@ defmodule Continuum.Schedules do
   def every(workflow, input, every_ms, opts \\ []),
     do: Continuum.RecurringSchedules.create(workflow, input, every_ms, opts)
 
+  @doc """
+  Creates a calendar definition using a five-field cron expression (minute,
+  hour, day of month, month, day of week). The first matching instant at or
+  after `:starts_at` (UTC, default now) becomes the initial cursor.
+
+  The `:time_zone` defaults to `"Etc/UTC"`. Configure an IANA-compatible
+  `Calendar.TimeZoneDatabase` on all nodes to use other zones. Nonexistent
+  local times are omitted and repeated times run at the first instant only.
+  Stored UTC occurrences and the cursor stay fixed after timezone data changes.
+  The same `:overlap`, `:missed` and `:max_catch_up` options as `every/4` apply.
+  """
+  @doc since: "0.11.0"
+  @spec cron(module(), term(), String.t(), keyword()) :: {:ok, binary()} | {:error, term()}
+  def cron(workflow, input, expression, opts \\ []),
+    do: Continuum.RecurringSchedules.cron(workflow, input, expression, opts)
+
   @doc "Lists recurring definitions using bounded keyset pagination."
   def list_recurring(opts \\ []), do: Continuum.RecurringSchedules.list(opts)
 
@@ -42,11 +58,12 @@ defmodule Continuum.Schedules do
   def list_occurrences(id, opts \\ []), do: Continuum.RecurringSchedules.occurrences(id, opts)
 
   @doc """
-  Previews or queues historical occurrences for a recurring interval definition.
+  Previews or queues historical occurrences for a recurring definition.
 
-  The inclusive UTC range may cover up to 100 interval slots and must end
+  The inclusive UTC range may cover up to 100 slots and must end
   before the stored next occurrence and no later than now. The current
-  interval grid, pinned workflow, input, namespace and overlap policy apply.
+  interval grid or cron rule with current timezone data, pinned workflow,
+  input, namespace and overlap policy apply.
   Ranges can predate definition creation. Explicit backfills work while paused.
 
   Returns `{:ok, %{mode: :preview | :executed, entries: entries}}`, oldest
