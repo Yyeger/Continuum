@@ -313,7 +313,7 @@ mix continuum.demo --observer
 
 ## 状态
 
-Continuum 当前版本为 **v0.11.0**。1.0 之前 API 仍可能调整，建议生产环境固定使用已验证的版本。
+Continuum 当前为 **v0.11.0（1.0 之前）**。API 仍可能调整，建议生产环境固定使用已验证的版本。
 发布历史和测试结果见 [更新日志](./CHANGELOG.md)。
 
 ## 开发
