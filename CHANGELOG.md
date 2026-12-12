@@ -1,97 +1,104 @@
 # Changelog
 
-## Unreleased
+## v0.11.0 — 2026-12-12 — Cron schedules and workflow recovery
 
-- Preserve child results while a failed parent can retry within retention.
-  Retry checks include child references inherited through `continue_as_new`.
-  Retries that depend on deleted history return `:missing_child_history`.
-  Archive only the contiguous expired prefix of a continuation chain.
-- Check schedule ownership again when committing a workflow start or
-  updating an attempt. A stale runner cannot dispatch a cancelled occurrence.
-- Poll custom journals for completion and report explicit run ID collisions
-  as `:already_exists` when a local process already owns the ID.
-- Scope Observer history reads and replay to the selected namespaces and
-  repository. Keep the timeline available when workflow code is missing.
-- Generate migrations in the repository's Ecto directory. Doctor checks
-  the default activity executor's dependencies, durable configuration and
-  the lease token sequence or counter.
-  Use `--named --repo MyApp.BillingRepo` for a named runtime.
-- Replay parallel compensation batches in named queries and keep UTC leases,
-  timers and retries working during timezone provider outages.
-- Return `:incomplete_history` when a named query finds gaps or stops at
-  a pending effect in a completed run. Manual retries can recover a child's
-  recorded outcome from a snapshot when the parent awaits it again.
-- Reject stale pruning plans if the chain has grown, a child moved to a
-  successor during locking or a run no longer meets the original age cutoff.
-  Reserve archived IDs still referenced by runs.
-- Check the expected namespace on locked signal and cancellation writes,
-  lease acquisition and await results, including when a run ID is reused.
-- Preserve the schedule retry budget during drain and the cron cursor
-  when a timezone lookup fails during a repeated hour. Support Observer
-  navigation when mounted at `/`.
-- Discard delayed snapshots when a manual retry changed the history or
-  the original run was pruned. Recheck PostgreSQL partitions under lock
-  before dropping expired events.
-- Reserve run IDs while ingress keys or activity results survive pruning.
-  Report `:idempotency_conflict` if a legacy key points to an unrelated run.
-- Forward guarded cancellations only to compatible engines. Observer can
-  cancel a run without decoding its historical input.
-- Track schedule batches through drain and identify overlapping occurrences
-  by their original workflow, namespace and start key.
-- Reject scoped PostgreSQL replay in a caller's transaction with insufficient
-  isolation. Keep SQLite UUID spelling consistent across queries and Observer,
-  and register PostgreSQL engines under the database's canonical UUID.
-- Require PostgreSQL `READ COMMITTED` for manual retries, pruning and chain
-  archival so their row locks protect against concurrent snapshot writes.
-- Verify activity result ownership before pruning with `:delete`. Reused
-  root IDs can skip reserved child and continuation UUIDs on a new start.
-- Apply the same schedule recovery checks during dispatch and drain. A
-  retained start key can recover an archived root without historical code.
-- Give pending cancellations priority after lease expiry, including runs
-  waiting on future timers. Unreadable workflow inputs no longer block a batch.
+**Database upgrade required on PostgreSQL and SQLite.** Stop workers and
+writers before upgrading. Fresh installations include the full schema.
 
-- Bind lease adoption, signal validation and durable waits to the physical run start.
-  Recheck a successor's signal contract when its version changes. A parent
-  can pass an already completed child's reference to its successor.
-- Exclude pending cancellations from activity claims and check again at
-  startup. Defer unreadable tasks without using an attempt or stalling peers.
-- Recheck the journal during long awaits, freeze named query answers on
-  suspension and block operator and lifecycle actions during read-only replay.
-- Preserve `nil` in signal mailboxes and keyed activity results. Track the
-  originating task for pruning and use database time for result writes and
-  schedule retries.
-- Preserve existing raw SQLite UUIDs during recovery and schedule dispatch.
-  Normalize new UUIDs at ingress, isolate unreadable recurring inputs,
-  handle calendar rollbacks across midnight, refresh Observer links using
-  canonical IDs and inherit parent namespaces in memory.
+1. From v0.9.x or v0.10.0, generate the calendar migration with
+   `mix continuum.gen.migration --from 0.9.3 --repo MyApp.Repo`. Substitute
+   your installed version and repo, then run `mix ecto.migrate`.
+2. Once the calendar columns exist, run
+   `mix continuum.gen.migration --from 0.11.0 --repo MyApp.Repo` and
+   `mix ecto.migrate`. This adds run and activity result identities and
+   reconnects completed children to their verified parent successors.
+3. Run `mix continuum.doctor --repo MyApp.Repo` and upgrade all schedule
+   runners before enabling cron.
 
-**Database upgrade required.** On PostgreSQL and SQLite, follow the
-[upgrade instructions](guides/schedules.md#upgrade-an-existing-installation)
-before running this revision. Existing v0.11.0 installations need the
-`--from 0.11.0` migration. It also transfers completed children to their
-verified parent successors.
+See the [upgrade guide](guides/schedules.md#upgrade-an-existing-installation)
+for earlier versions, partially upgraded databases and rollback instructions.
 
-## v0.11.0 — 2026-12-12 — Cron and timezone-aware schedules
+### Calendar schedules
 
 - Use `Continuum.schedule_cron/4` for five-field calendar rules. Non-UTC
   schedules use the host's IANA timezone database. Missing local minutes
-  are skipped and repeated minutes run once at the earlier UTC instant.
-- Keep UTC intervals and existing cursors unchanged. Cron uses the same
+  are skipped and repeated minutes run once at the earlier UTC instant,
+  including when clocks move back across midnight.
+- Existing UTC intervals keep their cadence and cursors. Cron uses the same
   overlap, downtime, uniqueness and backfill rules. Observer shows the
   expression, timezone, next UTC occurrence and any generation error.
-- **Upgrade PostgreSQL and SQLite before starting the new runtime.** From
-  v0.10.0, run `mix continuum.gen.migration --from 0.10.0 --repo MyApp.Repo`
-  then `mix ecto.migrate`. Substitute your installed version for v0.9.x.
-  Upgrade all runners before enabling cron. See the [scheduling guide](guides/schedules.md#upgrade-an-existing-installation)
-  for rollout and rollback details.
+- Runners recheck ownership when starting a workflow or updating an attempt.
+  A stale runner cannot dispatch a cancelled occurrence. Draining tracks
+  in-flight batches and preserves the retry budget.
+- Dispatch and drain use the original workflow, namespace and start key to
+  identify an occurrence. A retained key can recover an archived root when
+  its workflow code is unavailable.
+- An unreadable recurring input no longer stalls other schedules. A failed
+  timezone lookup preserves the cron cursor. UTC leases, timers and retries
+  continue working during timezone provider outages.
 
-On PostgreSQL 18 and SQLite, all 840 checks passed with seeds 0, 1, 42,
-100, 1000 and 99999 and in paranoid replay mode. All nine cluster tests
-passed separately. Upgrade and rollback checks preserved interval cursors
-from v0.8.5 on PostgreSQL and from v0.9.0 and v0.10.0 on both databases.
-The fresh orders installation passed two smoke runs and the recovery demo.
-Both lockfiles and the minimum and latest unlocked dependencies passed
-Hex audit. The downstream project, SQLite quickstart and package checks passed.
+### Run identity and recovery
+
+- Durable waits, lease adoption and signal validation follow the original
+  run start. Reusing an ID in the same namespace cannot redirect a waiter.
+  Long waits recheck the journal, including custom journals without PubSub.
+- Signal delivery rechecks the successor's contract if its version changes.
+  Signals, cancellations, lease acquisition and waits enforce the expected
+  namespace. Guarded cancellations go only to compatible engines.
+- After lease expiry, pending cancellations take priority over future timers.
+  Activity workers check for cancellation at claim time and again at startup.
+  Unreadable tasks are deferred without consuming an attempt, and unreadable
+  workflow inputs no longer block a batch.
+- Recovery and schedule dispatch preserve existing raw SQLite UUIDs. New
+  UUIDs are normalized at ingress. PostgreSQL engines register under the
+  database's canonical ID. Explicit local ID collisions return `:already_exists`.
+- Signal mailboxes and keyed activity results preserve `nil`. Result writes
+  and schedule retries use database time. In-memory children inherit the
+  parent's namespace.
+
+### Child workflows, retries and retention
+
+- Pass a completed child's reference through `continue_as_new`. A failed
+  parent retains its children's results while it can retry within retention.
+  Retry preview and execution check inherited references even after archival.
+  Missing history returns `:missing_child_history` before an activity reruns.
+  A recorded outcome can still be recovered from a snapshot.
+- Pruning rejects a stale plan if a chain grows, a child changes parents
+  while locks are acquired or a run no longer meets the original age cutoff.
+  Archival removes only the contiguous expired prefix of a chain.
+- Archived IDs stay reserved while other runs, ingress keys or activity
+  results reference them. A new start can skip reserved child and continuation
+  IDs. Pruning with `:delete` verifies activity result ownership. A legacy
+  key pointing to an unrelated run returns `:idempotency_conflict`.
+- PostgreSQL manual retries, pruning and chain archival require
+  `READ COMMITTED`. Partition cleanup rechecks expired events under lock.
+  Late snapshots are discarded after a retry changes history or the original
+  run is pruned.
+
+### Queries, Observer and setup
+
+- Named queries replay parallel compensation batches and freeze answers
+  at suspension. Gaps or pending effects in a completed history return
+  `:incomplete_history`. Read-only replay blocks operator and lifecycle actions.
+- Observer scopes history and replay to the selected namespaces and repo.
+  Scoped PostgreSQL replay rejects caller transactions with insufficient
+  isolation. Operators can inspect timelines without workflow code and cancel
+  runs without decoding their input.
+- Observer supports mounting at `/` and uses canonical IDs in navigation.
+  SQLite queries and Observer preserve the exact spelling of stored IDs.
+- The migration generator uses the repo's Ecto directory. Doctor checks
+  durable configuration, the default executor's dependencies and the lease
+  token sequence or counter. Use `--named --repo MyApp.BillingRepo` for a
+  named runtime.
+
+### Verification
+
+All 1,031 checks passed on PostgreSQL 18 and SQLite with seeds 0, 1, 42,
+100, 1000 and 99999. The paranoid replay sweep and all 15 cluster tests
+passed separately. The orders example passed its six tests, migrations,
+Doctor check, smoke test and crash recovery demo. Both lockfiles passed
+Hex audit. Formatting, compilation with warnings as errors, strict Credo,
+documentation links and the Hex package build passed.
 
 ## v0.10.0 — 2026-12-12 — Named workflow queries
 
