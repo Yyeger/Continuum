@@ -10,16 +10,32 @@ defmodule Continuum.DependencyContractTest do
     assert requirement =~ "0.22.4"
   end
 
-  test "advisory-affected dependency floors stay above their patched releases" do
-    deps = Mix.Project.config() |> Keyword.fetch!(:deps)
+  test "database dependencies exclude vulnerable releases" do
+    deps = Keyword.fetch!(Mix.Project.config(), :deps)
 
-    assert {:postgrex, postgrex} = Enum.find(deps, &match?({:postgrex, _}, &1))
-    assert postgrex =~ "0.22.4"
+    assert {:db_connection, db_connection} = List.keyfind(deps, :db_connection, 0)
+    refute Version.match?("2.10.2", db_connection)
+    assert Version.match?("2.10.3", db_connection)
 
-    assert {:phoenix_live_view, live_view, _opts} =
-             Enum.find(deps, &match?({:phoenix_live_view, _, _}, &1))
+    assert {:decimal, decimal} = List.keyfind(deps, :decimal, 0)
+    refute Version.match?("3.2.0", decimal)
+    assert Version.match?("3.2.1", decimal)
+  end
 
-    refute Version.match?("1.2.13", live_view)
-    assert Version.match?("1.2.14", live_view)
+  test "Observer requires patched Phoenix and LiveView releases" do
+    deps = Keyword.fetch!(Mix.Project.config(), :deps)
+
+    assert {:phoenix, phoenix, _} = List.keyfind(deps, :phoenix, 0)
+    refute Version.match?("1.7.25", phoenix)
+    assert Version.match?("1.7.26", phoenix)
+    refute Version.match?("1.8.17", phoenix)
+
+    unless System.get_env("CONTINUUM_MINIMUM_DEPS") == "1" do
+      assert Version.match?("1.8.18", phoenix)
+    end
+
+    assert {:phoenix_live_view, live_view, _} = List.keyfind(deps, :phoenix_live_view, 0)
+    refute Version.match?("1.2.15", live_view)
+    assert Version.match?("1.2.16", live_view)
   end
 end

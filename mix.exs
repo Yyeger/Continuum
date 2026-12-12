@@ -33,14 +33,18 @@ defmodule Continuum.MixProject do
   defp deps do
     [
       {:ecto_sql, dependency_version("~> 3.14", "3.14.0")},
+      # Ecto SQL already requires both. Enforce the fixes in consumers' lockfiles too.
+      {:db_connection, dependency_version(">= 2.10.3 and < 3.0.0", "2.10.3")},
+      {:decimal, dependency_version(">= 3.2.1 and < 4.0.0", "3.2.1")},
       {:postgrex, dependency_version("~> 0.22.4", "0.22.4")},
       {:ecto_sqlite3, dependency_version("~> 0.25", "0.25.0"), optional: true},
       {:jason, dependency_version("~> 1.4.5", "1.4.5")},
       {:telemetry, dependency_version("~> 1.3", "1.3.0")},
       {:phoenix_pubsub, dependency_version("~> 2.1", "2.1.0")},
-      {:phoenix, dependency_version(">= 1.7.24 and < 2.0.0", "1.7.24"), optional: true},
+      {:phoenix, dependency_version("~> 1.7.26 or >= 1.8.18 and < 2.0.0", "1.7.26"),
+       optional: true},
       {:phoenix_html, dependency_version("~> 4.4", "4.4.0"), optional: true},
-      {:phoenix_live_view, dependency_version(">= 1.2.14 and < 2.0.0", "1.2.14"), optional: true},
+      {:phoenix_live_view, dependency_version(">= 1.2.16 and < 2.0.0", "1.2.16"), optional: true},
       {:oban, dependency_version("~> 2.20", "2.20.0"), optional: true},
       {:bandit, dependency_version("~> 1.15", "1.15.0"), only: [:dev, :test], optional: true},
       {:lazy_html, dependency_version(">= 0.1.13", "0.1.13"), only: :test},

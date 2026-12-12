@@ -25,13 +25,13 @@ defmodule ContinuumExampleOrders.MixProject do
   defp deps do
     [
       {:continuum, path: "../.."},
-      {:phoenix, "~> 1.7"},
+      {:phoenix, "~> 1.7.26 or >= 1.8.18 and < 2.0.0"},
       {:phoenix_ecto, "~> 4.6"},
       {:ecto_sql, "~> 3.14"},
       {:postgrex, "~> 0.22.4"},
       {:jason, "~> 1.4"},
       {:phoenix_html, "~> 4.4"},
-      {:phoenix_live_view, ">= 1.2.14 and < 2.0.0"},
+      {:phoenix_live_view, ">= 1.2.16 and < 2.0.0"},
       {:opentelemetry_exporter, "~> 1.8"},
       {:opentelemetry, "~> 1.5"},
       {:opentelemetry_api, "~> 1.4"},
