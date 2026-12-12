@@ -8,6 +8,14 @@ defmodule Mix.Tasks.Continuum.Gen.MigrationTest do
       [path] = Path.wildcard("priv/test_repo/migrations/*_create_continuum_tables.exs")
       source = File.read!(path)
 
+      assert {:ok, _ast} = Code.string_to_quoted(source)
+
+      assert source =~
+               ~s|add :start_id, :bytea, null: false, default: fragment("uuid_send(gen_random_uuid())")|
+
+      assert source =~
+               ~r/create table\(:continuum_activity_results,.*?add :task_id, :uuid\s+add :seq,/s
+
       assert source =~ "PARTITION BY RANGE (inserted_at)"
       assert source =~ "PRIMARY KEY (run_id, seq, inserted_at)"
       assert source =~ "create_initial_event_partitions()"
@@ -54,6 +62,28 @@ defmodule Mix.Tasks.Continuum.Gen.MigrationTest do
       assert source =~ "add :cron_expression, :text"
       assert source =~ ~s(add :time_zone, :text, null: false, default: "Etc/UTC")
       assert source =~ "continuum_schedule_occurrence_idx"
+    end)
+  end
+
+  test "generates the reversible PostgreSQL run and result identity upgrade from 0.11.0" do
+    in_tmp(fn ->
+      Mix.Task.rerun("continuum.gen.migration", [
+        "--repo",
+        "Continuum.Test.Repo",
+        "--from",
+        "0.11.0"
+      ])
+
+      [path] =
+        Path.wildcard("priv/test_repo/migrations/*_add_continuum_run_and_result_identities.exs")
+
+      source = File.read!(path)
+      assert {:ok, _ast} = Code.string_to_quoted(source)
+      assert source =~ "if repo().__adapter__() == Ecto.Adapters.Postgres"
+      assert source =~ "ADD COLUMN start_id BYTEA NOT NULL DEFAULT uuid_send(gen_random_uuid())"
+      assert source =~ "ALTER TABLE continuum_activity_results ADD COLUMN task_id UUID"
+      assert source =~ "ALTER TABLE continuum_activity_results DROP COLUMN task_id"
+      assert source =~ "ALTER TABLE continuum_runs DROP COLUMN start_id"
     end)
   end
 

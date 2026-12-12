@@ -7,7 +7,7 @@ defmodule Continuum.Runtime.Journal.SnapshotStore do
   alias Continuum.Schema.{ActivityTask, Event, Run}
   alias Continuum.Snapshot
 
-  @identity [:id, :workflow, :version_hash, :namespace, :started_at]
+  @identity [:id, :start_id, :workflow, :version_hash, :namespace, :started_at]
 
   # The most recent event is an immutable anchor even when the same UUID,
   # workflow and database transaction timestamp are reused after pruning.
@@ -22,6 +22,7 @@ defmodule Continuum.Runtime.Journal.SnapshotStore do
         limit: 1,
         select: %{
           id: r.id,
+          start_id: r.start_id,
           workflow: r.workflow,
           version_hash: r.version_hash,
           namespace: r.namespace,

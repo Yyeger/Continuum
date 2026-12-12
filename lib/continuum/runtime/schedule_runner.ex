@@ -366,7 +366,7 @@ defmodule Continuum.Runtime.ScheduleRunner do
 
       changes = [
         state: "scheduled",
-        scheduled_at: SQL.add_utc(SQL.utc_now(), backoff_ms, :millisecond),
+        scheduled_at: SQL.add_utc(SQL.now(instance.repo), backoff_ms, :millisecond),
         last_error: error
       ]
 

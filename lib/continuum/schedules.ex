@@ -40,10 +40,16 @@ defmodule Continuum.Schedules do
   def cron(workflow, input, expression, opts \\ []),
     do: Continuum.RecurringSchedules.cron(workflow, input, expression, opts)
 
-  @doc "Lists recurring definitions using bounded keyset pagination."
+  @doc """
+  Lists recurring definitions using bounded keyset pagination. Each definition
+  with unreadable input has `:input` set to `nil` and an `:input_error` field.
+  """
   def list_recurring(opts \\ []), do: Continuum.RecurringSchedules.list(opts)
 
-  @doc "Loads one recurring definition."
+  @doc """
+  Loads one recurring definition. Unreadable input is reported as `:input_error`
+  with `:input` set to `nil`.
+  """
   def get_recurring(id, opts \\ []), do: Continuum.RecurringSchedules.get(id, opts)
 
   @doc "Pauses future occurrence generation; existing occurrences keep their current state."
@@ -84,14 +90,15 @@ defmodule Continuum.Schedules do
   def schedule_at(workflow, input, scheduled_at, opts \\ [])
 
   def schedule_at(workflow, input, %DateTime{} = scheduled_at, opts) do
+    Continuum.Runtime.Context.reject_read_only!(:schedule_at)
     instance = Instance.lookup(Keyword.get(opts, :instance, Continuum))
 
     with {:ok, repo} <- fetch_repo(instance),
          :ok <- DurableTerm.validate(input, :schedule_input),
          {:ok, metadata} <- Continuum.VersionRegistry.ensure_registered(workflow, instance),
          {:ok, attributes} <- normalize_attributes(Keyword.get(opts, :attributes, %{})) do
-      schedule_id = Keyword.get(opts, :id, Ecto.UUID.generate())
-      run_id = Keyword.get(opts, :run_id, Ecto.UUID.generate())
+      schedule_id = SQL.normalize_id(repo, Keyword.get_lazy(opts, :id, &Ecto.UUID.generate/0))
+      run_id = SQL.normalize_id(repo, Keyword.get_lazy(opts, :run_id, &Ecto.UUID.generate/0))
       now = DateTime.utc_now() |> DateTime.truncate(:microsecond)
 
       changeset =
@@ -126,9 +133,11 @@ defmodule Continuum.Schedules do
   @doc "Cancels a schedule that has not begun starting its run."
   @spec cancel(binary(), keyword()) :: :ok | {:error, :not_found | :already_started | term()}
   def cancel(schedule_id, opts \\ []) do
+    Continuum.Runtime.Context.reject_read_only!(:cancel_schedule)
     instance = Instance.lookup(Keyword.get(opts, :instance, Continuum))
 
     with {:ok, repo} <- fetch_repo(instance),
+         schedule_id = SQL.normalize_id(repo, schedule_id),
          {:ok, query} <-
            NamespacePrecondition.scope(from(s in Schedule, where: s.id == ^schedule_id), opts) do
       {count, _} =
@@ -148,11 +157,12 @@ defmodule Continuum.Schedules do
   """
   @spec get(binary(), keyword()) :: {:ok, map()} | {:error, :not_found | term()}
   def get(schedule_id, opts \\ []) do
+    Continuum.Runtime.Context.reject_read_only!(:get_schedule)
     instance = Instance.lookup(Keyword.get(opts, :instance, Continuum))
 
     with {:ok, repo} <- fetch_repo(instance),
          {:ok, query} <- NamespacePrecondition.scope(Schedule, opts) do
-      case repo.get(query, schedule_id) do
+      case repo.get(query, SQL.normalize_id(repo, schedule_id)) do
         nil -> {:error, :not_found}
         schedule -> {:ok, decode(schedule)}
       end

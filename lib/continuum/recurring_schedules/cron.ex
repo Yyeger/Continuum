@@ -151,8 +151,9 @@ defmodule Continuum.RecurringSchedules.Cron do
 
   defp seek(rule, bound, direction) do
     with {:ok, local} <- lookup(fn -> DateTime.shift_zone(bound, rule.zone, rule.database) end),
-         {:ok, threshold} <- first_minute(local, direction, rule.database) do
-      seek_local(rule, DateTime.to_date(local), bound, direction, threshold)
+         {:ok, start} <- search_start(local, direction, rule.database) do
+      threshold = start.hour * 60 + start.minute
+      seek_local(rule, NaiveDateTime.to_date(start), bound, direction, threshold)
     else
       {:error, reason} -> {:error, {:invalid_time_zone, reason}}
     end
@@ -196,19 +197,25 @@ defmodule Continuum.RecurringSchedules.Cron do
   defp ordered(list, :forward), do: list
   defp ordered(list, :backward), do: Enum.reverse(list)
 
-  # When now lies in the second copy of a repeated hour, a later wall time
-  # in its first copy can still be the latest occurrence before now.
-  defp first_minute(local, :backward, database) do
-    case lookup(fn ->
-           DateTime.from_naive(DateTime.to_naive(local), local.time_zone, database)
-         end) do
-      {:ambiguous, _, _} -> {:ok, 24 * 60 - 1}
-      {:error, _} = error -> error
-      _ -> {:ok, local.hour * 60 + local.minute}
+  # In the second copy of a repeated interval the latest eligible instant
+  # may have a later wall time, even on the next local date. Start at the
+  # wall time under the old offset. resolve/4 still checks the UTC bound.
+  defp search_start(local, :backward, database) do
+    wall = DateTime.to_naive(local)
+
+    case lookup(fn -> DateTime.from_naive(wall, local.time_zone, database) end) do
+      {:ambiguous, first, _} ->
+        {:ok, NaiveDateTime.add(wall, DateTime.diff(local, first))}
+
+      {:error, _} = error ->
+        error
+
+      _ ->
+        {:ok, wall}
     end
   end
 
-  defp first_minute(local, :forward, _), do: {:ok, local.hour * 60 + local.minute}
+  defp search_start(local, :forward, _), do: {:ok, DateTime.to_naive(local)}
 
   defp matching_day?(date, rule) do
     day? = date.day in rule.days

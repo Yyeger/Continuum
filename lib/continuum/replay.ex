@@ -83,6 +83,9 @@ defmodule Continuum.Replay do
   """
   @spec run(module(), term(), [map()], keyword()) :: result()
   def run(workflow_module, input, history, opts \\ []) do
+    # A nested replay could replace the enclosing read-only journal with a
+    # writable one, or clear the enclosing context when it returns.
+    Context.reject_read_only!(:replay)
     result = do_run(workflow_module, input, history, opts)
 
     if Keyword.get(opts, :follow_journaled_entrypoint, true) do
@@ -119,6 +122,7 @@ defmodule Continuum.Replay do
   """
   @spec of_run(binary(), keyword()) :: {:ok, report()} | {:error, term()}
   def of_run(run_id, opts \\ []) when is_binary(run_id) do
+    Context.reject_read_only!(:replay)
     instance = resolve_instance(opts)
 
     with {:ok, run, entrypoint, snapshot, events} <- load_run(instance, run_id, opts) do

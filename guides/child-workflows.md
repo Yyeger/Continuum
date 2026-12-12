@@ -76,6 +76,11 @@ state and journals it under the parent lease.
 
 ## Composing with `continue_as_new`
 
+When a parent continues, it can pass a `ChildRef` in the new input and call
+`await_child/1` in the successor. The successor inherits the relationship
+even if the child has already completed. Pruning keeps the child's result
+available while the successor is active.
+
 If an awaited child uses `continue_as_new`, the parent follows the continuation
 chain forward to its terminal run and returns that final result — never an
 intermediate `{:continued, _}` marker. See

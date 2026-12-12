@@ -345,9 +345,10 @@ Continuum.schedule_cron(MyApp.Invoice, %{account: "A123"}, "0 9 1 * *",
 Nonexistent local minutes are skipped. Repeated minutes run once at the
 earlier instant. UTC intervals keep their original cadence.
 
-**Upgrading to v0.11.0 requires a migration on PostgreSQL and SQLite.**
-Apply the [schema upgrade](https://github.com/Yyeger/Continuum/blob/v0.11.0/guides/schedules.md#upgrade-an-existing-installation)
-before starting the new runtime and update all runners before enabling cron.
+**Upgrading from v0.11.0 requires a migration on PostgreSQL and SQLite.**
+Apply the [schema upgrade](guides/schedules.md#upgrade-an-existing-installation)
+before starting the new runtime. Earlier installations also need the
+calendar migration.
 
 ### Operations & observability
 

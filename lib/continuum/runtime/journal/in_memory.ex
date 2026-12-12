@@ -133,9 +133,10 @@ defmodule Continuum.Runtime.Journal.InMemory do
   def start_child!(%Instance{} = instance, parent_run_id, child, _lease_token) do
     DurableTerm.validate!(child.input, :input)
 
-    __MODULE__
-    |> GenServer.call({:start_child, instance.name, parent_run_id, child})
-    |> unwrap_write!(:start_child!)
+    namespace =
+      __MODULE__
+      |> GenServer.call({:start_child, instance.name, parent_run_id, child})
+      |> unwrap_write!(:start_child!)
 
     # Started from the client, not from inside `handle_call/3`: the child engine
     # journals through this same GenServer as it boots, so starting it while the
@@ -144,6 +145,7 @@ defmodule Continuum.Runtime.Journal.InMemory do
     # transition wake the parent.
     case Continuum.Runtime.Engine.start_run(child.workflow, child.input,
            run_id: child.child_run_id,
+           namespace: namespace,
            journal: __MODULE__,
            instance: instance.name,
            activities: Map.get(child, :activity_stubs, %{})
@@ -415,7 +417,9 @@ defmodule Continuum.Runtime.Journal.InMemory do
                events ++ [normalize_event_seq(child.started_event, events)]
              end)
            end) do
-      {:reply, :ok, put_child_parent(state, instance_name, child.child_run_id, parent_run_id)}
+      parent = get_run_state(state, instance_name, parent_run_id)
+      state = put_child_parent(state, instance_name, child.child_run_id, parent_run_id)
+      {:reply, {:ok, parent.namespace}, state}
     else
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
@@ -634,6 +638,7 @@ defmodule Continuum.Runtime.Journal.InMemory do
   defp reply_update({:error, reason}, state), do: {:reply, {:error, reason}, state}
 
   defp unwrap_write!(:ok, _op), do: :ok
+  defp unwrap_write!({:ok, value}, _op), do: value
 
   defp unwrap_write!({:error, reason}, op) do
     raise JournalError, op: op, reason: reason

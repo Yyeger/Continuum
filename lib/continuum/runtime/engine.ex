@@ -19,6 +19,7 @@ defmodule Continuum.Runtime.Engine do
 
   defstruct [
     :run_id,
+    :start_id,
     :workflow_module,
     :input,
     :instance,
@@ -45,8 +46,8 @@ defmodule Continuum.Runtime.Engine do
   """
   def start_run(workflow_module, input, opts \\ []) do
     run_id = Keyword.get(opts, :run_id, Continuum.Runtime.IdGen.run_id())
-
-    start_child(workflow_module, input, run_id, opts)
+    # Only the dispatcher can resume a persisted row with its claimed input.
+    start_child(workflow_module, input, run_id, Keyword.drop(opts, [:resume, :start_id]))
   end
 
   @doc false
@@ -84,10 +85,7 @@ defmodule Continuum.Runtime.Engine do
   # Signals and remote wakes use the spelling returned by the database.
   # Register the engine under that same ID even on the first start.
   defp registry_run_id(instance, journal, id) when is_durable_journal(journal) do
-    case Continuum.Runtime.SQL.cast_run_id(instance.repo, id) do
-      {:ok, canonical} -> canonical
-      :error -> id
-    end
+    Continuum.Runtime.SQL.normalize_id(instance.repo, id)
   end
 
   defp registry_run_id(_instance, _journal, id), do: id
@@ -234,8 +232,8 @@ defmodule Continuum.Runtime.Engine do
   @doc """
   Block the caller until the run completes (or `timeout` ms elapses).
 
-  Polls the journal at 5 ms intervals. Source of truth is the journal —
-  works even after the engine process has exited.
+  Uses PubSub for prompt wakeups and periodically rechecks the journal
+  in case a notice was missed. Works after the engine process has exited.
 
   Accepts `journal:` in opts to override which journal adapter to poll.
   """
@@ -349,8 +347,10 @@ defmodule Continuum.Runtime.Engine do
     end
   end
 
+  @await_recheck_ms 250
+
   defp await_run_finished(instance, run_id, deadline, {_journal, namespace} = source) do
-    timeout = remaining_timeout(deadline)
+    timeout = min(remaining_timeout(deadline), @await_recheck_ms)
 
     receive do
       {:run_finished, ^run_id, state, payload} when is_nil(namespace) ->
@@ -359,13 +359,22 @@ defmodule Continuum.Runtime.Engine do
       # Broadcasts carry no namespace. A guarded waiter uses them only to
       # wake up and obtains the actual result from the scoped journal row.
       {:run_finished, ^run_id, _, _} ->
-        case poll_once(instance, run_id, source) do
-          :pending -> await_run_finished(instance, run_id, deadline, source)
-          result -> result
-        end
+        recheck_await(instance, run_id, deadline, source)
     after
       timeout ->
-        poll_until(instance, run_id, deadline, source)
+        recheck_await(instance, run_id, deadline, source)
+    end
+  end
+
+  defp recheck_await(instance, run_id, deadline, source) do
+    case poll_once(instance, run_id, source) do
+      :pending ->
+        if deadline_expired?(deadline),
+          do: {:error, :timeout},
+          else: await_run_finished(instance, run_id, deadline, source)
+
+      result ->
+        result
     end
   end
 
@@ -547,6 +556,7 @@ defmodule Continuum.Runtime.Engine do
 
     state = %__MODULE__{
       run_id: run_id,
+      start_id: if(start_lease, do: start_lease.start_id, else: opts[:start_id]),
       workflow_module: workflow_module,
       input: input,
       instance: instance,
@@ -610,25 +620,37 @@ defmodule Continuum.Runtime.Engine do
 
   def handle_cast(:drain, state), do: {:stop, :normal, %{state | status: :drained}}
 
-  # A dispatcher claimed this run while a live local engine already owned it
-  # (fresh-start race): hand the rotated token to the existing engine instead
-  # of dropping it, which would fence the engine out until the orphaned lease
-  # expired — a full TTL stall with no engine holding authority.
+  # A cancelled engine can outlive its row. Resolve the incoming token to
+  # its actual start before handing it to a process retaining workflow input.
+  # A delayed offer that has itself lost the lease must not retire a new owner.
   def handle_call(
         {:adopt_lease, run_id, owner, token, cancel_requested_at},
         _from,
-        %{run_id: run_id} = state
-      ) do
-    track_lease(state.instance, %Lease{run_id: run_id, owner: owner, token: token}, nil)
+        %{run_id: run_id, journal: journal} = state
+      )
+      when is_durable_journal(journal) do
+    case Lease.current_start(state.instance.repo, run_id, owner, token) do
+      nil ->
+        {:reply, {:error, :stale_lease}, state}
 
-    state = %{
-      state
-      | lease_owner: owner,
-        lease_token: token,
-        cancel_requested_at: cancel_requested_at
-    }
+      start_id when start_id == state.start_id ->
+        track_lease(state.instance, %Lease{run_id: run_id, owner: owner, token: token}, nil)
 
-    {:reply, :ok, state, {:continue, :run}}
+        state = %{
+          state
+          | lease_owner: owner,
+            lease_token: token,
+            cancel_requested_at: cancel_requested_at
+        }
+
+        {:reply, :ok, state, {:continue, :run}}
+
+      _other_start ->
+        untrack_lease(state)
+        # The dispatcher may retry immediately upon receiving the reply.
+        Registry.unregister(state.instance.registry, run_id)
+        {:stop, :normal, {:error, :run_mismatch}, state}
+    end
   end
 
   def handle_call({:adopt_lease, _run_id, _owner, _token, _cancel_requested_at}, _from, state) do

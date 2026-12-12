@@ -332,17 +332,17 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
     defp load_run(%{assigns: %{namespace: nil}} = socket), do: socket
 
     defp load_run(socket) do
-      run_id = socket.assigns.run_id
       instance = socket.assigns.instance
       opts = options(socket)
 
-      with {:ok, run} <- Continuum.Observer.get_run(run_id, opts),
+      with {:ok, %{id: run_id} = run} <- Continuum.Observer.get_run(socket.assigns.run_id, opts),
            {:ok, event_page} <- Continuum.Observer.list_events(run_id, opts),
            {:ok, activities} <- Continuum.Observer.list_activity_tasks(run_id, opts),
            {:ok, signal_contracts} <- load_contracts(run_id, opts) do
         socket
         |> assign(
           run: run,
+          run_id: run_id,
           events: event_page.entries,
           event_cursor: event_page.next_cursor,
           activities: activities,

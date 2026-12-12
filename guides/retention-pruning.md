@@ -84,7 +84,8 @@ starts, archival of the conflicting root and pruning with `:delete` report
 `:idempotency_conflict`. Verify ownership before removing any retained data.
 
 Before removing an activity result, `:delete` checks the run and its completed
-task. The module, key, sequence, result and timestamps must agree. A missing
+task. The module, key, sequence, result and originating task ID must agree.
+Legacy results without a task ID still require consistent timestamps. A missing
 or unreadable task or a cached result from a previous use of the UUID stops
 the entire batch with `:idempotency_conflict`. You can still prune history
 using `:keep`, which preserves all activity results and ingress keys.

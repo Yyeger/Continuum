@@ -37,6 +37,9 @@ Workflow code must not directly call non-deterministic APIs such as:
 * `Logger.*` — use `Continuum.log/2`, which journals the breadcrumb and emits
   only at the live tail
 * `Process.send/3`
+* runtime lifecycle and readiness calls such as `Continuum.drain/1` and
+  `Continuum.ready?/1`, or live reads such as `Continuum.get_run/2`,
+  `Continuum.list_runs/1` and `Continuum.query/3`
 * `:timer.sleep/1` and the rest of the `:timer` scheduling API — use `timer/1`
 * shared mutable state: `:ets`, `:dets`, `:mnesia`, `:counters`, `:atomics`,
   and `:persistent_term`

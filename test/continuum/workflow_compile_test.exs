@@ -157,6 +157,26 @@ defmodule Continuum.WorkflowCompileTest do
       end
     end
 
+    test "runtime lifecycle operations and live reads refuse to compile" do
+      for call <- [
+            "Continuum.children()",
+            "Continuum.drain(instance: :billing)",
+            "Continuum.readiness()",
+            "Continuum.ready?()",
+            "Continuum.drained?()",
+            "Continuum.list_runs()",
+            "alias Continuum, as: C\nimport C, only: [drain: 0]\ndrain()",
+            "import Continuum, only: [drain: 0]\n(&drain/0).()",
+            "import Continuum.Schedules, only: [pause_recurring: 1]\npause_recurring(1)",
+            "import Continuum.Query, only: [list: 0]\nlist()",
+            ~s|Continuum.get_run("id")|
+          ] do
+        assert_raise CompileError, ~r/Determinism violation/, fn ->
+          compile_workflow("Runtime", "def run(_) do\n#{call}\nend")
+        end
+      end
+    end
+
     test "a workflow that calls Continuum.signal refuses to compile" do
       assert_raise CompileError, ~r/signal\/3 is a side effect/, fn ->
         defmodule BadFlow4 do

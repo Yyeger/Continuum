@@ -18,7 +18,10 @@ defmodule Continuum.Runtime.InMemoryChildTest do
   defmodule Leaf do
     use Continuum.Workflow, version: 1
 
-    def run(input), do: {:ok, {:leaf, input.id}}
+    def run(input) do
+      set_query(:id, input.id)
+      {:ok, {:leaf, input.id}}
+    end
   end
 
   defmodule FailingLeaf do
@@ -82,6 +85,17 @@ defmodule Continuum.Runtime.InMemoryChildTest do
 
     assert {:ok, %{state: :completed, result: {:ok, {:parent_saw, {:leaf, "a"}}}}} =
              Continuum.await(parent_id, 2_000)
+  end
+
+  test "a child inherits the parent's namespace for scoped reads" do
+    opts = [journal: InMemory, namespace: "retail"]
+    {:ok, parent_id} = Continuum.start(SequentialParent, %{id: "a"}, opts)
+    assert {:ok, %{state: :completed}} = Continuum.await(parent_id, 2_000, opts)
+    [%{child_run_id: child_id} | _] = InMemory.load(Instance.default(), parent_id)
+    assert {:ok, "a"} = Continuum.query(child_id, :id, opts)
+
+    assert {:error, :not_found} =
+             Continuum.query(child_id, :id, journal: InMemory, namespace: "default")
   end
 
   test "a parent fans out to several in-memory children" do

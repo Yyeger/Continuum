@@ -11,6 +11,34 @@ defmodule Continuum.ReplayTest do
 
   alias Continuum.Runtime.Journal.InMemory
 
+  defmodule LegacyCaller do
+    def run({module, fun, args}), do: apply(module, fun, args)
+  end
+
+  test "read-only replay rejects live API calls even when the compiler never saw them" do
+    opts = [instance: :unregistered]
+    now = DateTime.utc_now()
+
+    for call <- [
+          {Continuum, :children, [[name: :unregistered]]},
+          {Continuum, :start, [LegacyCaller, nil, opts]},
+          {Continuum, :cancel, ["id", opts]},
+          {Continuum, :signal, ["id", :go, nil, opts]},
+          {Continuum, :signal_unique, ["id", :go, nil, "key", opts]},
+          {Continuum, :set_attributes, ["id", %{}, opts]},
+          {Continuum, :get_run, ["id", opts]},
+          {Continuum, :query, ["id", :status, opts]},
+          {Continuum, :schedule_at, [LegacyCaller, nil, now, opts]},
+          {Continuum.Schedules, :cancel, ["id", opts]},
+          {Continuum.Schedules, :pause_recurring, ["id", opts]},
+          {Continuum.Schedules, :backfill, ["id", now, now, opts]},
+          {Continuum.Replay, :run, [LegacyCaller, nil, [], [journal: InMemory]]}
+        ] do
+      assert {:error, {:error, %Continuum.ReadOnlyJournalError{run_id: "outer"}, _}} =
+               Continuum.Replay.run(LegacyCaller, call, [], run_id: "outer")
+    end
+  end
+
   describe "happy-path execution + replay" do
     defmodule TwoStepFlow do
       use Continuum.Workflow, version: 1

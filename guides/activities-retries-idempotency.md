@@ -102,6 +102,11 @@ between maps for large, long-lived imports.
 
 ## Progress and cooperative cancellation
 
+Once the database records a cancellation request, the built-in and Oban
+executors skip queued tasks for that run. Workers also check for cancellation
+after claiming a task and before launching its body. Activities already in
+progress must cooperate with cancellation.
+
 Long-running activities can opt into a runtime context:
 
 ```elixir
@@ -160,6 +165,12 @@ The built-in durable and Oban executors share this check. Inline tests
 validate heartbeat details and run synchronously without a worker timer.
 
 ## Choosing a retry policy
+
+If a worker node cannot decode a queued activity, Continuum releases that
+task for retry after five seconds and preserves its current attempt. Other
+tasks in the batch can still run. Repeated `:unreadable_task` rejections on
+`[:continuum, :activity_dispatcher, :claim_rejected]` can indicate missing
+deployed code or a corrupt payload.
 
 ```elixir
 defmodule MyApp.Activities.ChargeCard do

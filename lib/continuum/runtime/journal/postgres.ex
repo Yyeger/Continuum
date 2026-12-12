@@ -46,6 +46,7 @@ defmodule Continuum.Runtime.Journal.Postgres do
   end
 
   defp start_run_with_repo(run_id, workflow, input, opts) do
+    run_id = SQL.normalize_id(repo(), run_id)
     {changeset, workflow, namespace, idempotency_key} = prepare_run(run_id, workflow, input, opts)
 
     case Keyword.get(opts, :lease) do
@@ -105,6 +106,7 @@ defmodule Continuum.Runtime.Journal.Postgres do
   def enqueue_run(%Instance{} = instance, run_id, workflow, input, opts) do
     with_repo(instance, fn ->
       unless repo().in_transaction?(), do: raise(ArgumentError, "enqueue requires a transaction")
+      run_id = SQL.normalize_id(repo(), run_id)
       {changeset, workflow, namespace, key} = prepare_run(run_id, workflow, input, opts)
 
       case reserve_ingress_key(namespace, workflow, key, run_id) do
@@ -217,24 +219,25 @@ defmodule Continuum.Runtime.Journal.Postgres do
         Continuum.Runtime.ScheduleClaim.consume!(repo(), lease_opts[:schedule_claim], changeset)
         reserve_ingress_key!(namespace, workflow, idempotency_key, run_id)
 
-        with {:ok, _run} <-
+        with {:ok, run} <-
                insert_incarnation(Ecto.Changeset.change(changeset, %{lease_owner: owner})),
              {:ok, token} <- lease_fresh_run(run_id, ttl_seconds) do
-          token
+          {token, run.start_id}
         else
           {:error, reason} -> repo().rollback(reason)
         end
       end)
 
     case result do
-      {:ok, token} ->
+      {:ok, {token, start_id}} ->
         Telemetry.execute([:continuum, :lease, :acquired], %{}, %{
           run_id: run_id,
           owner: owner,
           lease_token: token
         })
 
-        {:ok, %Continuum.Runtime.Lease{run_id: run_id, owner: owner, token: token}}
+        {:ok,
+         %Continuum.Runtime.Lease{run_id: run_id, owner: owner, token: token, start_id: start_id}}
 
       {:error, reason} ->
         classify_start_error(reason, workflow, namespace, idempotency_key)
@@ -847,8 +850,8 @@ defmodule Continuum.Runtime.Journal.Postgres do
     with_repo(instance, fn -> follow_continued_chain(run_id) end)
   end
 
-  defp follow_continued_chain(run_id) do
-    sql = """
+  defp chain_tip_sql do
+    """
     WITH RECURSIVE chain AS (
       SELECT id, 0 AS depth FROM continuum_runs WHERE id = $1
       UNION ALL
@@ -866,15 +869,42 @@ defmodule Continuum.Runtime.Journal.Postgres do
           WHERE successor.continued_from_run_id = r.id
         )
     )
-    SELECT #{SQL.text_id(repo(), "id")}
+    SELECT id
     FROM candidates
     ORDER BY rooted DESC, depth DESC, id DESC
     LIMIT 1
     """
+  end
+
+  defp follow_continued_chain(run_id) do
+    sql = "SELECT #{SQL.text_id(repo(), "id")} FROM (#{chain_tip_sql()}) AS tip"
 
     case SQL.query(repo(), sql, [SQL.uuid(repo(), run_id)]) do
       {:ok, %{rows: [[terminal_id]]}} -> terminal_id
       _ -> run_id
+    end
+  end
+
+  # Resolve the address and read the validator's identity in one statement.
+  # A separate lookup by tip UUID could already see an unrelated new root.
+  @doc false
+  def signal_target(%Instance{repo: repo}, run_id, namespace) do
+    sql = """
+    SELECT #{SQL.text_id(repo, "r.id")}, r.start_id, r.namespace, r.workflow, r.version_hash
+    FROM continuum_runs r JOIN (#{chain_tip_sql()}) AS tip ON r.id = tip.id
+    """
+
+    case SQL.query(repo, sql, [SQL.uuid(repo, SQL.normalize_id(repo, run_id))]) do
+      {:ok, %{rows: [[id, start_id, current, workflow, hash]]}}
+      when is_binary(start_id) and (is_nil(namespace) or namespace == current) ->
+        {:ok,
+         %{id: id, start_id: start_id, namespace: current, workflow: workflow, version_hash: hash}}
+
+      {:ok, _} ->
+        {:error, :not_found}
+
+      {:error, _} = error ->
+        error
     end
   end
 
@@ -973,13 +1003,12 @@ defmodule Continuum.Runtime.Journal.Postgres do
                    }) do
               set_terminal_retention!(run_id)
 
-              # Re-parent unawaited live children to the successor: their
-              # child_started events live in the dead run's history, so the
-              # successor cannot await them, but cancelling the chain must
-              # still cascade into them.
+              # A ChildRef can be passed to the successor even after the
+              # child finished. Transfer the whole relationship under the
+              # parent lock so lookup, pruning and cancellation agree.
               repo().update_all(
                 from(r in Run,
-                  where: r.parent_run_id == ^run_id and r.state in ["running", "suspended"]
+                  where: r.parent_run_id == ^run_id and r.namespace == ^run.namespace
                 ),
                 set: [parent_run_id: next_run_id]
               )
@@ -1139,7 +1168,10 @@ defmodule Continuum.Runtime.Journal.Postgres do
                      t.id == ^task.id and t.run_id == ^task.run_id and t.state == "leased" and
                        t.lease_owner == ^task.lease_owner and t.attempt == ^task.attempt
                  ),
-                 set: [state: "completed", result: encode_term(committed_result)]
+                 set: [
+                   state: "completed",
+                   result: encode_term(committed_result, :activity_result)
+                 ]
                ) do
           mark_run_wake_pending!(task.run_id, lease_token)
           :ok
@@ -1233,7 +1265,10 @@ defmodule Continuum.Runtime.Journal.Postgres do
                      t.id == ^task.id and t.run_id == ^task.run_id and t.state == "leased" and
                        t.lease_owner == ^task.lease_owner
                  ),
-                 set: [state: "completed", result: encode_term(committed_result)]
+                 set: [
+                   state: "completed",
+                   result: encode_term(committed_result, :activity_result)
+                 ]
                ) do
           mark_run_wake_pending!(task.run_id, lease_token)
           :ok
@@ -1925,6 +1960,7 @@ defmodule Continuum.Runtime.Journal.Postgres do
     DurableTerm.validate!(payload, :signal)
     signal_name = Atom.to_string(name)
     delivery_id = normalize_delivery_id(Keyword.get(opts, :delivery_id))
+    validated = opts[:validated_run]
     now = DateTime.utc_now()
 
     result =
@@ -1932,9 +1968,14 @@ defmodule Continuum.Runtime.Journal.Postgres do
         # Lock while walking the chain. If a concurrent continue_as_new wins,
         # this waits, sees the completed predecessor, and re-locks the
         # successor; if delivery wins, the later continue migrates the signal.
-        case lock_signal_delivery_tip(run_id, opts[:namespace]) do
+        case lock_signal_delivery_tip(run_id, opts[:namespace], validated) do
           %Run{state: state} when state not in ["running", "suspended"] ->
             repo().rollback(:run_terminal)
+
+          %Run{} = tip
+          when is_map(validated) and
+                 (tip.workflow != validated.workflow or tip.version_hash != validated.version_hash) ->
+            {:revalidate, Map.take(tip, [:id, :start_id, :namespace, :workflow, :version_hash])}
 
           %Run{id: delivered_run_id} = run ->
             {inserted_count, _signals} =
@@ -1946,7 +1987,7 @@ defmodule Continuum.Runtime.Journal.Postgres do
                     correlation_id: run.correlation_id || run.id,
                     name: signal_name,
                     delivery_id: delivery_id,
-                    payload: encode_term(payload),
+                    payload: encode_term(payload, :signal),
                     delivered: false,
                     inserted_at: now
                   }
@@ -1987,6 +2028,9 @@ defmodule Continuum.Runtime.Journal.Postgres do
       end)
 
     case result do
+      {:ok, {:revalidate, successor}} ->
+        {:error, {:revalidate_signal, successor}}
+
       {:ok, {delivered_run_id, status}} ->
         Telemetry.execute([:continuum, :signal, :delivered], %{}, %{
           run_id: delivered_run_id,
@@ -2019,13 +2063,23 @@ defmodule Continuum.Runtime.Journal.Postgres do
           "expected :delivery_id to be a non-empty binary of at most 255 bytes, got: #{inspect(other)}"
   end
 
-  defp lock_signal_delivery_tip(run_id, namespace) do
+  defp lock_signal_delivery_tip(run_id, namespace, validated) do
     case repo().one(for_update(from(r in Run, where: r.id == ^run_id))) do
+      nil when is_map(validated) ->
+        repo().rollback(:not_found)
+
       nil ->
         case follow_continued_chain(run_id) do
           ^run_id -> repo().rollback(:not_found)
-          archived_tip -> lock_signal_delivery_tip(archived_tip, namespace)
+          archived_tip -> lock_signal_delivery_tip(archived_tip, namespace, nil)
         end
+
+      %Run{} = run
+      when is_map(validated) and
+             (is_nil(run.start_id) or run.start_id != validated.start_id or
+                run.namespace != validated.namespace or run.workflow != validated.workflow or
+                run.version_hash != validated.version_hash) ->
+        repo().rollback(:not_found)
 
       %Run{namespace: current} when not is_nil(namespace) and current != namespace ->
         repo().rollback(:not_found)
@@ -2033,7 +2087,7 @@ defmodule Continuum.Runtime.Journal.Postgres do
       %Run{state: "completed"} = run ->
         case follow_continued_chain(run_id) do
           ^run_id -> run
-          successor -> lock_signal_delivery_tip(successor, namespace)
+          successor -> lock_signal_delivery_tip(successor, run.namespace, nil)
         end
 
       %Run{} = run ->
@@ -2176,7 +2230,7 @@ defmodule Continuum.Runtime.Journal.Postgres do
   defp maybe_commit_idempotency_result(task, result, idempotency) do
     activity_module = activity_module_key(Keyword.fetch!(idempotency, :module))
     idempotency_key = Keyword.fetch!(idempotency, :key)
-    now = DateTime.utc_now()
+    now = db_now()
 
     {count, _} =
       repo().insert_all(
@@ -2186,8 +2240,9 @@ defmodule Continuum.Runtime.Journal.Postgres do
             activity_module: activity_module,
             idempotency_key: idempotency_key,
             run_id: task.run_id,
+            task_id: task.id,
             seq: task.seq + 1,
-            result: encode_term(result),
+            result: encode_term(result, :activity_result),
             completed_at: now
           }
         ],
@@ -3081,7 +3136,10 @@ defmodule Continuum.Runtime.Journal.Postgres do
   defp db_now, do: SQL.now(repo())
 
   defp encode_term(term, root \\ :value)
-  defp encode_term(nil, :input), do: :erlang.term_to_binary(nil)
+
+  defp encode_term(nil, root) when root in [:input, :signal, :activity_result],
+    do: :erlang.term_to_binary(nil)
+
   defp encode_term(nil, _root), do: nil
 
   defp encode_term(term, root) do

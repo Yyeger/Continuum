@@ -50,6 +50,19 @@ unless Enum.any?(columns, fn [_, name | _] -> name == "cron_expression" end) do
   )
 end
 
+columns = Quickstart.Repo.query!("PRAGMA table_info(continuum_runs)").rows
+
+unless Enum.any?(columns, fn [_, name | _] -> name == "start_id" end) do
+  "Quickstart.IdentityMigration"
+  |> Mix.Tasks.Continuum.Gen.Migration.identity_source()
+  |> Code.compile_string()
+
+  Ecto.Migrator.run(Quickstart.Repo, [{3, Quickstart.IdentityMigration}], :up,
+    all: true,
+    log: false
+  )
+end
+
 children =
   Continuum.children(
     name: :quickstart,

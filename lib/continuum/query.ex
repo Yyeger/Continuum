@@ -521,6 +521,7 @@ defmodule Continuum.Query do
   defp decode_cursor(_cursor, _direction, _field), do: {:error, :invalid_cursor}
 
   defp repo_instance(opts) do
+    Continuum.Runtime.Context.reject_read_only!(:query)
     instance = Instance.lookup(Keyword.get(opts, :instance, Continuum))
 
     case instance.repo do

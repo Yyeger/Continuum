@@ -386,6 +386,7 @@ defmodule Continuum.Pruner do
   # ingress key. Check before deleting the task records. The result sequence
   # is the originating task's sequence plus one, including parallel batches.
   # A replacement may have read the cached value at exactly the same step.
+  # For legacy results alone, also require the original timestamp evidence.
   defp check_result_ownership!(repo, run_ids) do
     results =
       from(a in ActivityResult,
@@ -393,7 +394,10 @@ defmodule Continuum.Pruner do
         on: r.id == a.run_id,
         left_join: t in ActivityTask,
         on: t.run_id == a.run_id and t.seq + 1 == a.seq and t.state == "completed",
-        on: a.completed_at > r.started_at and a.completed_at >= t.scheduled_at,
+        on:
+          a.task_id == t.id or
+            (is_nil(a.task_id) and a.completed_at > r.started_at and
+               a.completed_at >= t.scheduled_at),
         on: t.result == a.result,
         where: a.run_id in ^run_ids,
         select: {a.activity_module, a.idempotency_key, t.mfa}

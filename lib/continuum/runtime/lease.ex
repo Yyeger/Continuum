@@ -12,7 +12,7 @@ defmodule Continuum.Runtime.Lease do
   SQLite shares with the application.
   """
 
-  defstruct [:run_id, :owner, :token, :cancel_requested_at]
+  defstruct [:run_id, :owner, :token, :cancel_requested_at, :start_id]
 
   alias Continuum.Runtime.SQL
   alias Continuum.Telemetry
@@ -23,6 +23,7 @@ defmodule Continuum.Runtime.Lease do
           run_id: binary(),
           owner: binary(),
           token: integer(),
+          start_id: binary() | nil,
           cancel_requested_at: DateTime.t() | NaiveDateTime.t() | nil
         }
 
@@ -36,6 +37,19 @@ defmodule Continuum.Runtime.Lease do
 
   def owner(instance_name) do
     "#{node()}/#{instance_name}/#{System.unique_integer([:positive, :monotonic])}"
+  end
+
+  @doc false
+  def current_start(repo, run_id, owner, token) do
+    import Ecto.Query
+
+    repo.one(
+      from(r in Continuum.Schema.Run,
+        where: r.id == ^run_id and r.lease_owner == ^owner and r.lease_token == ^token,
+        where: r.state in ["running", "suspended"],
+        select: r.start_id
+      )
+    )
   end
 
   @doc """

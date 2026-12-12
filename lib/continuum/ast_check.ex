@@ -103,6 +103,23 @@ defmodule Continuum.AstCheck do
     {Process, :link} => "process links are not durable; wrap in an activity",
     {Process, :unlink} => "process links are not durable; wrap in an activity",
     {Process, :exit} => "process mutation is non-deterministic; wrap in an activity",
+    {Continuum, :children} => "configure the runtime in the application's supervision tree",
+    {Continuum, :drain} => "drain the runtime outside workflow code",
+    {Continuum, :readiness} => "check runtime readiness outside workflow code",
+    {Continuum, :ready?} => "check runtime readiness outside workflow code",
+    {Continuum, :drained?} => "check runtime readiness outside workflow code",
+    {Continuum, :list_runs} => "list runs outside the workflow or through an activity",
+    {Continuum, :get_run} => "read run state outside the workflow or through an activity",
+    {Continuum.Query, :list} => "list runs outside the workflow or through an activity",
+    {Continuum.Query, :get_run} => "read run state outside the workflow or through an activity",
+    {Continuum.Query, :counts_by_state} =>
+      "count runs outside the workflow or through an activity",
+    {Continuum.Query, :set_attributes} =>
+      "set attributes outside workflow code or through an activity",
+    {Continuum.WorkflowQuery, :run} =>
+      "query run state outside the workflow or through an activity",
+    {Continuum.Replay, :run} => "replay runs outside workflow code",
+    {Continuum.Replay, :of_run} => "replay runs outside workflow code",
     {Continuum, :start} =>
       "start root workflows outside workflow code; use await(child(MyWorkflow.run(input))) for children",
     {Continuum, :query} => "query run state outside the workflow or through an activity",
@@ -829,7 +846,7 @@ defmodule Continuum.AstCheck do
   # Track in-body `import` directives so later unqualified calls in the same
   # definition resolve against them even when no caller env is available.
   defp check_node({:import, _meta, [module_ast | rest]} = node, acc, _file, env) do
-    case import_spec(module_ast, rest, env) do
+    case import_spec(module_ast, rest, acc.aliases, env) do
       {:ok, spec} -> {node, %{acc | imports: [spec | acc.imports]}}
       :error -> {node, acc}
     end
@@ -842,10 +859,19 @@ defmodule Continuum.AstCheck do
 
   # Local (unqualified) calls: `apply(...)`, `spawn(...)`, `send(self(), ...)`,
   # or a forbidden function pulled in by `import`.
+  defp check_node({:&, _, [{:/, _, [{fun, meta, ctx}, arity]}]} = node, acc, file, env)
+       when is_atom(fun) and is_atom(ctx) and is_integer(arity) do
+    {node, check_local_call({fun, arity}, meta, acc, file, env)}
+  end
+
   defp check_node({fun, meta, args} = node, acc, file, env)
        when is_atom(fun) and is_list(meta) and is_list(args) do
-    arity = length(args)
+    {node, check_local_call({fun, length(args)}, meta, acc, file, env)}
+  end
 
+  defp check_node(node, acc, _file, _env), do: {node, acc}
+
+  defp check_local_call({fun, arity}, meta, acc, file, env) do
     hit =
       walked_import_hit(acc.imports, fun, arity) ||
         env_import_hit(env, fun, arity) ||
@@ -860,14 +886,12 @@ defmodule Continuum.AstCheck do
           hint: hint
         }
 
-        {node, record(acc, violation)}
+        record(acc, violation)
 
       nil ->
-        {node, acc}
+        acc
     end
   end
-
-  defp check_node(node, acc, _file, _env), do: {node, acc}
 
   defp record(acc, violation), do: %{acc | violations: [violation | acc.violations]}
 
@@ -961,14 +985,14 @@ defmodule Continuum.AstCheck do
 
   defp alias_as_option(_rest), do: nil
 
-  defp import_spec(module_ast, rest, env) do
+  defp import_spec(module_ast, rest, aliases, env) do
     opts =
       case rest do
         [opts] when is_list(opts) -> opts
         _ -> []
       end
 
-    case import_module(module_ast, env) do
+    case import_module(module_ast, aliases, env) do
       mod when is_atom(mod) and not is_nil(mod) ->
         {:ok,
          %{
@@ -982,15 +1006,11 @@ defmodule Continuum.AstCheck do
     end
   end
 
-  defp import_module({:__aliases__, _, _} = alias_ast, %Macro.Env{} = env),
-    do: Macro.expand(alias_ast, env)
+  defp import_module({:__aliases__, _, _} = alias_ast, aliases, env),
+    do: resolve_alias(alias_ast, aliases, env)
 
-  defp import_module({:__aliases__, _, parts}, nil) do
-    if Enum.all?(parts, &is_atom/1), do: Module.concat(parts), else: nil
-  end
-
-  defp import_module(mod, _env) when is_atom(mod), do: mod
-  defp import_module(_module_ast, _env), do: nil
+  defp import_module(mod, _aliases, _env) when is_atom(mod), do: mod
+  defp import_module(_module_ast, _aliases, _env), do: nil
 
   # `only:`/`except:` are honored when they are literal `[fun: arity]` lists;
   # anything else (`only: :functions`, computed lists) is treated as a full
@@ -1009,9 +1029,22 @@ defmodule Continuum.AstCheck do
   defp walked_import_hit(imports, fun, arity) do
     Enum.find_value(imports, fn %{module: mod, only: only, except: except} ->
       cond do
-        is_list(only) and {fun, arity} not in only -> nil
-        is_list(except) and {fun, arity} in except -> nil
-        true -> forbidden_hit(mod, fun)
+        is_list(only) and {fun, arity} not in only ->
+          nil
+
+        is_list(except) and {fun, arity} in except ->
+          nil
+
+        # A whole-module ban must only match functions that the module exports.
+        # An unrestricted import doesn't turn every subsequent call into one.
+        is_list(only) or not is_map_key(@forbidden_modules, mod) ->
+          forbidden_hit(mod, fun)
+
+        function_exported?(mod, fun, arity) or macro_exported?(mod, fun, arity) ->
+          forbidden_hit(mod, fun)
+
+        true ->
+          nil
       end
     end)
   end
@@ -1036,7 +1069,7 @@ defmodule Continuum.AstCheck do
   defp fallback_local_hit(_env, _fun, _arity), do: nil
 
   defp forbidden_hit(mod, fun) do
-    case Map.fetch(@forbidden, {mod, fun}) do
+    case forbidden_hint(mod, fun) do
       {:ok, hint} -> {mod, fun, hint}
       :error -> nil
     end

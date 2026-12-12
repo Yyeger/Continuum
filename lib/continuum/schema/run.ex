@@ -6,6 +6,9 @@ defmodule Continuum.Schema.Run do
   @foreign_key_type :binary_id
 
   schema "continuum_runs" do
+    # A caller-supplied run ID can be reused after pruning. Each physical
+    # start, including children and continuations, gets its own identity.
+    field(:start_id, :binary, autogenerate: {Ecto.UUID, :bingenerate, []})
     field(:workflow, :string)
     field(:version_hash, :binary)
     field(:namespace, :string, default: "default")

@@ -17,7 +17,17 @@ defmodule Continuum.NamespacePreconditionTest do
   # Interleave a replacement immediately after an authorized read, without
   # sleeping or relying on a particular process winning a database race.
   defmodule RacingRepo do
-    defdelegate query(sql, params), to: Repo
+    def query(sql, params) do
+      result = Repo.query(sql, params)
+      if match?({:target, _}, Process.get(__MODULE__)), do: after_target()
+      result
+    end
+
+    defp after_target do
+      {:target, action} = Process.delete(__MODULE__)
+      action.()
+    end
+
     defdelegate transaction(fun, opts), to: Repo
     defdelegate in_transaction?(), to: Repo
     defdelegate rollback(reason), to: Repo
@@ -161,7 +171,7 @@ defmodule Continuum.NamespacePreconditionTest do
   test "a replacement after contract lookup cannot receive a signal or a wakeup" do
     for delivery <- [:ordinary, :unique] do
       id = start_unleased()
-      instance = RacingRepo.after_read(2, fn -> replace_run(id) end)
+      instance = RacingRepo.after_read(:target, fn -> replace_run(id) end)
       opts = [instance: instance, journal: Postgres, namespace: "tenant-a"]
 
       result =

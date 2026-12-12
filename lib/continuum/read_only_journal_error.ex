@@ -1,12 +1,12 @@
 defmodule Continuum.ReadOnlyJournalError do
   @moduledoc """
-  Raised when read-only replay reaches a journal write.
+  Raised when read-only replay reaches a live runtime API or journal operation.
 
   `Continuum.Replay` and `mix continuum.replay` are structurally read-only: the
   context they build is given its history up front and carries
   `Continuum.Runtime.Journal.ReadOnly`, which implements every journal callback
-  as a raise. Reaching one means a replay path tried to mutate durable state,
-  so the raise is a bug report rather than something a caller should rescue.
+  as a raise. The public `Continuum` API also rejects live operations from
+  that context, including calls from previously compiled workflows.
   """
 
   defexception [:operation, :run_id]
@@ -17,7 +17,7 @@ defmodule Continuum.ReadOnlyJournalError do
   def message(%__MODULE__{operation: operation, run_id: run_id}) do
     "read-only replay attempted #{operation}" <>
       run_suffix(run_id) <>
-      "; replay never writes to the journal. Please report this as a Continuum bug"
+      ". Keep live runtime calls outside workflow code"
   end
 
   defp run_suffix(nil), do: ""

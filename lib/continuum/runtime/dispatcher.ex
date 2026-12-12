@@ -173,7 +173,7 @@ defmodule Continuum.Runtime.Dispatcher do
     WHERE r.id = candidates.id
     RETURNING r.id::text, r.workflow, r.version_hash,
               CASE WHEN r.cancel_requested_at IS NULL THEN r.input END,
-              r.lease_token, r.trace_context, r.cancel_requested_at
+              r.lease_token, r.trace_context, r.cancel_requested_at, r.start_id
     """
 
     case instance.repo.query(sql, [owner, batch_size, ttl_seconds] ++ extra_params) do
@@ -192,7 +192,7 @@ defmodule Continuum.Runtime.Dispatcher do
 
     sql = """
     SELECT id, workflow, version_hash,
-           CASE WHEN cancel_requested_at IS NULL THEN input END, trace_context
+           CASE WHEN cancel_requested_at IS NULL THEN input END, trace_context, start_id
     FROM continuum_runs
     WHERE state IN ('running', 'suspended')
       AND (cancel_requested_at IS NOT NULL OR state = 'running'
@@ -207,11 +207,20 @@ defmodule Continuum.Runtime.Dispatcher do
       %{rows: candidates} =
         repo.query!(sql, [SQL.timestamp(repo, now), batch_size] ++ extra_params)
 
-      Enum.map(candidates, fn [run_id, workflow, version_hash, input, trace_context] ->
+      Enum.map(candidates, fn [run_id, workflow, version_hash, input, trace_context, start_id] ->
         [token, cancel_requested_at] =
           Lease.lease_sqlite_row!(repo, run_id, owner, ttl_seconds, now)
 
-        [run_id, workflow, version_hash, input, token, trace_context, cancel_requested_at]
+        [
+          run_id,
+          workflow,
+          version_hash,
+          input,
+          token,
+          trace_context,
+          cancel_requested_at,
+          start_id
+        ]
       end)
     end)
   rescue
@@ -227,8 +236,8 @@ defmodule Continuum.Runtime.Dispatcher do
         {"", []}
 
       ids ->
-        {"AND (cancel_requested_at IS NOT NULL OR id NOT IN (SELECT value FROM json_each(?3)))",
-         [Jason.encode!(ids)]}
+        {"AND (cancel_requested_at IS NOT NULL OR (state = 'running' AND lease_owner IS NULL)
+              OR id NOT IN (SELECT value FROM json_each(?3)))", [Jason.encode!(ids)]}
     end
   end
 
@@ -240,6 +249,8 @@ defmodule Continuum.Runtime.Dispatcher do
   # on every one-second poll costs more than the adoptions it avoids.
   # A pending cancellation can bypass this optimization once the lease
   # expires, even when a stalled engine is still registered locally.
+  # A newly inserted, unleased row also needs dispatch. Any local engine
+  # left over from an earlier start cannot be its owner.
   #
   # Ids go over as dumped `uuid` values rather than text, so the comparison
   # does not have to cast `id` on every candidate row.
@@ -252,8 +263,8 @@ defmodule Continuum.Runtime.Dispatcher do
         {"", []}
 
       ids ->
-        {"AND (cancel_requested_at IS NOT NULL OR NOT (id = ANY($4::uuid[])))",
-         [Enum.map(ids, &Ecto.UUID.dump!/1)]}
+        {"AND (cancel_requested_at IS NOT NULL OR (state = 'running' AND lease_owner IS NULL)
+              OR NOT (id = ANY($4::uuid[])))", [Enum.map(ids, &Ecto.UUID.dump!/1)]}
     end
   rescue
     ArgumentError -> {"", []}
@@ -266,10 +277,12 @@ defmodule Continuum.Runtime.Dispatcher do
          input,
          token,
          trace_context,
-         cancel_requested_at
+         cancel_requested_at,
+         start_id
        ]) do
     %{
       run_id: run_id,
+      start_id: start_id,
       workflow: workflow,
       version_hash: version_hash,
       input: input,
@@ -326,6 +339,7 @@ defmodule Continuum.Runtime.Dispatcher do
     opts = [
       instance: instance,
       journal: Journal.for_repo(instance.repo),
+      start_id: claim.start_id,
       lease_owner: claim.lease_owner,
       lease_token: claim.lease_token,
       trace_context: claim.trace_context,
@@ -339,13 +353,15 @@ defmodule Continuum.Runtime.Dispatcher do
         :ok
 
       {:error, {:already_started, pid}} ->
-        # An engine registered between our local-registry snapshot and the
-        # claim. We rotated the token, so hand it to the live engine rather
-        # than fencing it out for a full lease TTL.
+        # A registered engine may still belong to a pruned run. It checks
+        # the claimed token's start identity before accepting ownership.
         case Engine.adopt_lease(pid, claim.run_id, claim.lease_owner, claim.lease_token,
                cancel_requested_at: claim.cancel_requested_at
              ) do
           :ok ->
+            :ok
+
+          {:error, :stale_lease} ->
             :ok
 
           {:error, reason} ->
@@ -373,7 +389,7 @@ defmodule Continuum.Runtime.Dispatcher do
 
       {:error, reason} ->
         Logger.error(
-          "Continuum dispatcher failed to release #{claim.run_id} while draining: " <>
+          "Continuum dispatcher failed to release unstarted claim for #{claim.run_id}: " <>
             inspect(reason)
         )
     end
@@ -385,7 +401,10 @@ defmodule Continuum.Runtime.Dispatcher do
         :ok
 
       {:error, {:already_started, _pid}} ->
-        :ok
+        # A blocked process can outlive the adoption call. Return this
+        # specific token so the next pass need not wait for lease expiry.
+        # A delayed offer will recheck ownership before using it.
+        release_unstarted_claim(Keyword.fetch!(opts, :instance), claim)
 
       {:error, :not_ready} ->
         release_unstarted_claim(Keyword.fetch!(opts, :instance), claim)

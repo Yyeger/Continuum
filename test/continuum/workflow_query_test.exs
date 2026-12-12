@@ -35,6 +35,38 @@ defmodule Continuum.WorkflowQueryTest do
     end
   end
 
+  defmodule Cleanup do
+    use Continuum.Workflow
+
+    def run(:next), do: :done
+
+    def run(action) do
+      set_query(:status, :pending)
+
+      try do
+        case action do
+          :wait -> await(signal(:decision))
+          :continue -> continue_as_new(:next)
+        end
+      after
+        set_query(:status, :done)
+        set_query(:cleanup, true)
+      end
+    end
+  end
+
+  # Stand in for a workflow compiled before the scanner rejected drain/1.
+  defmodule LegacyDrain do
+    def __continuum_workflow__ do
+      %{module: __MODULE__, version: 1, version_hash: :crypto.hash(:sha256, "legacy drain")}
+    end
+
+    def run(name) do
+      Continuum.Workflow.set_query(:status, :pending)
+      Continuum.drain(instance: name)
+    end
+  end
+
   defmodule FirstEffect do
     use Continuum.Workflow
 
@@ -187,6 +219,38 @@ defmodule Continuum.WorkflowQueryTest do
 
       assert {:error, :incomplete_history} = Continuum.query(id, :status, opts)
     end
+  end
+
+  test "cleanup updates the answer only after the wait actually returns", %{opts: opts} do
+    {:ok, id} = Continuum.start(Cleanup, :wait, opts)
+    :ok = Continuum.Test.drive_until_state(id, [:suspended], opts)
+    assert {:ok, :pending} = Continuum.query(id, :status, opts)
+    assert {:error, :query_not_found} = Continuum.query(id, :cleanup, opts)
+
+    :ok = Continuum.signal(id, :decision, :approved, opts)
+    assert {:ok, %{result: :approved}} = Continuum.Test.drive(id, opts)
+    assert {:ok, :done} = Continuum.query(id, :status, opts)
+    assert {:ok, true} = Continuum.query(id, :cleanup, opts)
+  end
+
+  test "a continuation freezes its predecessor's answer before cleanup", %{opts: opts} do
+    {:ok, id} = Continuum.start(Cleanup, :continue, opts)
+    assert {:ok, %{result: :done}} = Continuum.Test.drive(id, opts)
+    assert {:ok, :pending} = Continuum.query(id, :status, opts)
+    assert {:error, :query_not_found} = Continuum.query(id, :cleanup, opts)
+  end
+
+  test "replaying a previously compiled workflow cannot drain the runtime",
+       %{opts: opts, instance: instance, journal: journal} do
+    id = Ecto.UUID.generate()
+    :ok = journal.start_run(instance, id, LegacyDrain, instance.name, namespace: "retail")
+    assert Continuum.ready?(opts)
+    assert {:error, :replay_failed} = Continuum.query(id, :status, opts)
+
+    assert {:error, {:error, %Continuum.ReadOnlyJournalError{operation: :drain}, _}} =
+             Continuum.Replay.run(LegacyDrain, instance.name, [])
+
+    assert Continuum.ready?(opts)
   end
 
   test "a cancelled run can show a recorded wait until that history is removed",

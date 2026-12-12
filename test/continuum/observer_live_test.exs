@@ -243,6 +243,19 @@ defmodule Continuum.ObserverLiveTest do
     end
   end
 
+  test "an uppercase PostgreSQL link uses the stored ID for wait hints and live updates" do
+    {:ok, id} = Continuum.Test.start_postgres(SignalFlow, %{}, namespace: "retail")
+    :ok = Continuum.Test.drive_until_state(id, [:suspended])
+    {:ok, view, html} = live(build_conn(), "/retail/runs/#{String.upcase(id)}")
+    assert html =~ id
+    assert html =~ "Waiting for signal"
+    assert has_element?(view, "#co-cancel-run")
+
+    assert :ok = Continuum.Observer.cancel_run(id, namespace: "retail")
+    assert_eventually(fn -> render(view) =~ "cancelled" end)
+    refute has_element?(view, "#co-cancel-run")
+  end
+
   test "run detail sends a signal and refreshes the timeline" do
     {:ok, run_id} = Continuum.Test.start_postgres(SignalFlow, %{})
     wait_for_event(run_id, "signal_awaited")

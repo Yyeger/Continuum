@@ -8,6 +8,7 @@ defmodule Continuum.RecurringSchedules.Backfill do
   alias Continuum.Schema.{RecurringSchedule, Schedule}
 
   def run(id, from_at, until_at, opts) do
+    Continuum.Runtime.Context.reject_read_only!(:backfill)
     instance = Instance.lookup(Keyword.get(opts, :instance, Continuum))
     execute = Keyword.get(opts, :execute, false)
 
@@ -21,6 +22,7 @@ defmodule Continuum.RecurringSchedules.Backfill do
           {:error, :invalid_execute}
 
         true ->
+          id = SQL.normalize_id(instance.repo, id)
           backfill(instance.repo, where(query, [s], s.id == ^id), from_at, until_at, execute)
       end
     end

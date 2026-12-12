@@ -78,6 +78,7 @@ defmodule Continuum do
   """
   @spec children(keyword()) :: [Supervisor.child_spec()]
   def children(opts \\ []) do
+    Context.reject_read_only!(:children)
     opts = Continuum.Config.validate_children!(opts)
     name = Keyword.get(opts, :name, Continuum)
 
@@ -173,6 +174,7 @@ defmodule Continuum do
   """
   @spec drain(keyword()) :: {:ok, map()} | {:error, term()}
   def drain(opts \\ []) do
+    Context.reject_read_only!(:drain)
     instance = Instance.lookup(Keyword.get(opts, :instance, Continuum))
     Heartbeater.drain(instance, Keyword.get(opts, :timeout))
   end
@@ -186,6 +188,8 @@ defmodule Continuum do
   """
   @spec readiness(keyword()) :: Continuum.Readiness.t()
   def readiness(opts \\ []) do
+    Context.reject_read_only!(:readiness)
+
     opts
     |> Keyword.get(:instance, Continuum)
     |> Instance.lookup()
@@ -217,6 +221,8 @@ defmodule Continuum do
   """
   @spec start(workflow_module(), input(), keyword()) :: {:ok, run_id()} | {:error, term()}
   def start(workflow_module, input, opts \\ []) do
+    Context.reject_read_only!(:start)
+
     Continuum.Runtime.Engine.start_run(
       workflow_module,
       input,
@@ -303,6 +309,7 @@ defmodule Continuum do
   """
   @spec signal(run_id(), atom(), term(), keyword()) :: :ok | {:error, term()}
   def signal(run_id, name, payload, opts) do
+    Context.reject_read_only!(:signal)
     Continuum.Runtime.SignalRouter.deliver(run_id, name, payload, opts)
   end
 
@@ -316,6 +323,8 @@ defmodule Continuum do
   @spec signal_unique(run_id(), atom(), term(), binary(), keyword()) ::
           {:ok, :delivered | :duplicate} | {:error, term()}
   def signal_unique(run_id, name, payload, delivery_id, opts \\ []) do
+    Context.reject_read_only!(:signal_unique)
+
     with :ok <- validate_unique_key(:delivery_id, delivery_id) do
       Continuum.Runtime.SignalRouter.deliver_unique(run_id, name, payload, delivery_id, opts)
     end
@@ -352,6 +361,7 @@ defmodule Continuum do
   """
   @spec cancel(run_id(), keyword()) :: :ok | {:error, term()}
   def cancel(run_id, opts \\ []) do
+    Context.reject_read_only!(:cancel)
     Continuum.Runtime.Engine.cancel(run_id, opts)
   end
 
@@ -365,6 +375,7 @@ defmodule Continuum do
   """
   @spec await(run_id(), timeout(), keyword()) :: {:ok, map()} | {:error, term()}
   def await(run_id, timeout \\ 5_000, opts \\ []) do
+    Context.reject_read_only!(:await)
     Continuum.Runtime.Engine.await(run_id, timeout, opts)
   end
 

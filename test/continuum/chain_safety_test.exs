@@ -34,11 +34,32 @@ defmodule Continuum.ChainSafetyTest do
   defmodule Payment do
     use Continuum.Activity
     def charge(_), do: :paid
+
+    def lookup(key) do
+      Continuum.Test.ImpureProbe.notify(key, {:lookup, key})
+      nil
+    end
   end
 
   defmodule Charge do
     use Continuum.Workflow
+    def run({:lookup, key}), do: activity(Payment.lookup(key), idempotency_key: key)
     def run(key), do: activity(Payment.charge(key), idempotency_key: key)
+  end
+
+  defmodule Handoff do
+    use Continuum.Workflow
+
+    def run({:next, child}) do
+      await(signal(:collect))
+      await_child(child)
+    end
+
+    def run(input) do
+      child = start_child(Echo, input)
+      await(signal(:advance))
+      continue_as_new({:next, child})
+    end
   end
 
   defmodule Parent do
@@ -321,8 +342,13 @@ defmodule Continuum.ChainSafetyTest do
     result = repo.one!(ActivityResult)
 
     for fields <- [
-          [completed_at: DateTime.add(DateTime.utc_now(), -30, :day)],
-          [completed_at: result.completed_at, idempotency_key: "unrelated"],
+          [task_id: Ecto.UUID.generate()],
+          [task_id: nil, completed_at: DateTime.add(DateTime.utc_now(), -30, :day)],
+          [
+            task_id: result.task_id,
+            completed_at: result.completed_at,
+            idempotency_key: "unrelated"
+          ],
           [idempotency_key: "payment", activity_module: "Elixir.Other"]
         ] do
       repo.update_all(ActivityResult, set: fields)
@@ -330,6 +356,87 @@ defmodule Continuum.ChainSafetyTest do
       assert repo.exists?(ActivityTask)
       assert repo.exists?(ActivityResult)
       assert repo.exists?(Event)
+    end
+  end
+
+  test "a keyed nil result survives a cache hit and prunes with its original task",
+       %{repo: repo, opts: opts} do
+    key = Test.ImpureProbe.register()
+
+    ids =
+      for _ <- 1..2 do
+        {:ok, id} = Continuum.start(Charge, {:lookup, key}, opts)
+        assert {:ok, %{result: nil}} = Test.drive(id, opts)
+        expire(repo, id)
+        id
+      end
+
+    assert_received {:lookup, ^key}
+    refute_received {:lookup, ^key}
+    [original, cached] = ids
+    result = repo.get_by!(ActivityResult, idempotency_key: key)
+    assert result.result == :erlang.term_to_binary(nil)
+    assert result.run_id == original
+    task = repo.get!(ActivityTask, result.task_id)
+    assert task.run_id == original
+    assert task.result == result.result
+    assert repo.get_by!(ActivityTask, run_id: cached).result == result.result
+
+    # Even apparent clock skew cannot turn a known originating task into
+    # an ambiguous legacy result.
+    repo.update_all(from(a in ActivityResult, where: a.run_id == ^original),
+      set: [completed_at: DateTime.add(task.scheduled_at, -1, :microsecond)]
+    )
+
+    assert {:ok, plan} = Pruner.plan(repo: repo, idempotency_policy: :delete)
+
+    assert {:ok, %{deleted_run_count: 2, deleted_idempotency_count: 1}} =
+             Pruner.execute(plan, repo: repo)
+
+    refute repo.get_by(ActivityResult, idempotency_key: key)
+  end
+
+  test "Observer null and empty signals are delivered as nil",
+       %{repo: repo, opts: opts} do
+    for form <- ["null", ""] do
+      {:ok, id} = Continuum.start(Wait, :second, opts)
+      :ok = Test.drive_until_state(id, [:suspended], opts)
+      assert {:ok, nil} = Continuum.Observer.decode_signal_payload(form)
+      assert :ok = Continuum.Observer.send_signal(id, "done", nil, opts)
+      assert {:ok, %{result: nil}} = Test.drive(id, opts)
+      assert repo.get_by!(Signal, run_id: id).payload == :erlang.term_to_binary(nil)
+    end
+  end
+
+  test "a successor can await a child completed on either side of the handoff",
+       %{repo: repo, opts: opts} do
+    for order <- [:before, :after] do
+      {:ok, parent} = Continuum.start(Handoff, :cancel, opts)
+      :ok = Test.drive_until_state(parent, [:suspended], opts)
+      child = repo.get_by!(Run, parent_run_id: parent).id
+      :ok = Test.drive_until_state(child, [:suspended], opts)
+
+      finish = fn ->
+        :ok = Continuum.signal(child, :cancel_me, :done, opts)
+        assert {:ok, %{result: :done}} = Test.drive(child, opts)
+      end
+
+      if order == :before, do: finish.()
+      :ok = Continuum.signal(parent, :advance, true, opts)
+      :ok = Test.drive_until_state(parent, [:completed], opts)
+      next = successor(repo, parent)
+      :ok = Test.drive_until_state(next, [:suspended], opts)
+      if order == :after, do: finish.()
+
+      assert repo.get!(Run, child).parent_run_id == next
+      expire(repo, child)
+      assert {:ok, plan} = Pruner.plan(repo: repo)
+      refute child in plan.run_ids
+      :ok = Continuum.signal(parent, :collect, true, opts)
+      assert {:ok, %{run_id: ^next, result: :done}} = Test.drive(parent, opts)
+      assert {:ok, plan} = Pruner.plan(repo: repo)
+      assert child in plan.run_ids
+      assert {:ok, _} = Pruner.execute(plan, repo: repo)
     end
   end
 

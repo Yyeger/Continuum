@@ -9,6 +9,7 @@ defmodule Continuum.Schema.ActivityResult do
     field(:activity_module, :string, primary_key: true)
     field(:idempotency_key, :string, primary_key: true)
     field(:run_id, :binary_id)
+    field(:task_id, :binary_id)
     field(:seq, :integer)
     field(:result, :binary)
     field(:completed_at, :utc_datetime_usec)

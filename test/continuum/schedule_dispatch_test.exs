@@ -6,8 +6,8 @@ defmodule Continuum.ScheduleDispatchTest do
   import Ecto.Query
 
   alias Continuum.{Pruner, RecurringSchedules, Schedules, Test}
-  alias Continuum.Runtime.{Instance, ScheduleRunner}
-  alias Continuum.Schema.{Event, Run, RunIngressKey, Schedule}
+  alias Continuum.Runtime.{Instance, ScheduleRunner, SQL}
+  alias Continuum.Schema.{Event, RecurringSchedule, Run, RunIngressKey, Schedule}
   alias Continuum.Test.{Repo, SQLiteCase, SQLiteRepo}
 
   defmodule Flow do
@@ -58,6 +58,61 @@ defmodule Continuum.ScheduleDispatchTest do
     instance = Instance.lookup(name)
     on_exit(fn -> Instance.register(%{instance | repo: nil}) end)
     [instance: instance]
+  end
+
+  test "Multi and direct starts use the same row for a raw UUID", %{repo: repo, opts: opts} do
+    raw = Ecto.UUID.bingenerate()
+    id = Ecto.UUID.load!(raw)
+    tx_opts = if repo == SQLiteRepo, do: [mode: :immediate], else: []
+
+    multi =
+      Continuum.Multi.enqueue(Ecto.Multi.new(), :job, Flow, :first, [run_id: raw] ++ opts)
+
+    assert {:ok, %{job: %{run_id: ^id, status: :enqueued}}} = repo.transaction(multi, tx_opts)
+    assert {:error, _} = Continuum.start(Flow, :second, [run_id: raw] ++ opts)
+    assert repo.aggregate(Run, :count) == 1
+    assert %{correlation_id: ^id} = repo.get!(Run, id)
+    assert {:ok, %{result: :first}} = Test.drive(id, opts)
+  end
+
+  test "the schedule claim and run use canonical UUIDs and preserve SQLite text case", %{
+    repo: repo,
+    opts: opts,
+    due: due
+  } do
+    raw = Ecto.UUID.bingenerate()
+    upper = String.upcase(Ecto.UUID.generate())
+    stored = if repo == SQLiteRepo, do: upper, else: String.downcase(upper)
+
+    for {supplied, expected} <- [{raw, Ecto.UUID.load!(raw)}, {upper, stored}] do
+      settings = [id: supplied, run_id: supplied] ++ opts
+      assert {:ok, ^expected} = Continuum.schedule_at(Flow, :work, due, settings)
+      assert {:ok, 1} = ScheduleRunner.dispatch_once(opts)
+
+      assert {:ok, %{id: ^expected, run_id: ^expected, state: :started}} =
+               Schedules.get(supplied, opts)
+
+      assert {:ok, %{result: :work}} = Continuum.await(expected, 5_000, opts)
+    end
+  end
+
+  test "an unreadable recurring input does not prevent inspection of the definition or its peers",
+       %{repo: repo, opts: opts} do
+    opts = [overlap: :allow, missed: :skip] ++ opts
+    raw = Ecto.UUID.bingenerate()
+    id = Ecto.UUID.load!(raw)
+    {:ok, ^id} = Continuum.schedule_cron(Flow, :old, "0 9 * * *", [id: raw] ++ opts)
+    {:ok, good} = Continuum.schedule_every(Flow, :healthy, 60_000, opts)
+    atom = "retired_input_" <> Ecto.UUID.generate()
+    bytes = <<131, 119, byte_size(atom), atom::binary>>
+    repo.update_all(from(r in RecurringSchedule, where: r.id == ^id), set: [input: bytes])
+
+    assert {:ok, %{id: ^id, input: nil, input_error: :undecodable} = row} =
+             Schedules.get_recurring(raw, opts)
+
+    assert {:ok, %{entries: entries}} = Schedules.list_recurring(opts)
+    assert row in entries
+    assert %{input: :healthy} = Enum.find(entries, &(&1.id == good))
   end
 
   test "a drained runner leaves due schedules and recurring cursors untouched", %{
@@ -624,7 +679,9 @@ defmodule Continuum.ScheduleDispatchTest do
     query = from(s in Schedule, where: s.id == ^bad)
     repo.update_all(query, set: [input: <<"broken">>])
 
+    before_claim = SQL.now(repo)
     assert {:ok, 2} = ScheduleRunner.dispatch_once(opts)
+    after_retry = SQL.now(repo)
     assert {:ok, %{run_id: run, state: :started}} = Schedules.get(good, opts)
     assert {:ok, %{result: :good}} = Continuum.await(run, 5_000, opts)
 
@@ -632,7 +689,8 @@ defmodule Continuum.ScheduleDispatchTest do
              Schedules.get(bad, opts)
 
     assert row.last_error =~ "undecodable"
-    assert DateTime.compare(row.scheduled_at, due) == :gt
+    assert DateTime.diff(row.scheduled_at, before_claim, :millisecond) >= 5_000
+    assert DateTime.diff(row.scheduled_at, after_retry, :millisecond) <= 7_000
     repo.update_all(query, set: [attempt: 11, scheduled_at: due])
 
     assert {:ok, 1} = ScheduleRunner.dispatch_once(opts)

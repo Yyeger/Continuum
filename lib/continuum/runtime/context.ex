@@ -77,6 +77,19 @@ defmodule Continuum.Runtime.Context do
   @doc "Are we currently inside a workflow process?"
   def active?, do: not is_nil(get())
 
+  # Older compiled workflows and helper calls can bypass the AST check. Live
+  # APIs resolve their own journal independently of the replay's context.
+  @doc false
+  def reject_read_only!(operation) do
+    case Process.get(@key) do
+      %__MODULE__{journal: Continuum.Runtime.Journal.ReadOnly, run_id: id} ->
+        raise Continuum.ReadOnlyJournalError, operation: operation, run_id: id
+
+      _ ->
+        :ok
+    end
+  end
+
   @doc false
   def validate_return!(result) do
     case get() do

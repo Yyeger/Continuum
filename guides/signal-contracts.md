@@ -26,6 +26,12 @@ calls are checked during compilation, catching spelling mistakes before a
 workflow version is deployed. Dynamic signal names remain possible but are
 checked at delivery time.
 
+On PostgreSQL and SQLite, a signal validated for a pruned run returns
+`{:error, :not_found}` if the ID has been reused before the mailbox write.
+If the workflow continues into a different version during validation,
+the successor's contract is checked before delivery. Validators should
+therefore tolerate repeated calls.
+
 Workflows that omit `:signals` retain the open signal behavior used by earlier
 Continuum releases. Observer reads the exact contract from the run's journaled
 workflow version and presents declared names in its signal form.

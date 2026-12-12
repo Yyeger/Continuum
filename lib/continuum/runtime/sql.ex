@@ -262,6 +262,16 @@ defmodule Continuum.Runtime.SQL do
     end
   end
 
+  # Use the same ID for the registry, ingress reservations and persisted
+  # rows. Leave non-UUID validation to the existing journal or adapter.
+  @doc false
+  def normalize_id(repo, id) do
+    case cast_run_id(repo, id) do
+      {:ok, canonical} -> canonical
+      :error -> id
+    end
+  end
+
   @doc """
   Encode a run id for a raw query parameter.
   """

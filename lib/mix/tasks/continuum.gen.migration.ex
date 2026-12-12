@@ -10,6 +10,7 @@ defmodule Mix.Tasks.Continuum.Gen.Migration do
       mix continuum.gen.migration --from 0.8.1
       mix continuum.gen.migration --from 0.8.5
       mix continuum.gen.migration --from 0.10.0
+      mix continuum.gen.migration --from 0.11.0
 
   Writes a single migration file under the repo's Ecto migrations directory
   (for example `priv/billing_repo/migrations/` for `MyApp.BillingRepo`).
@@ -24,6 +25,8 @@ defmodule Mix.Tasks.Continuum.Gen.Migration do
   partitions) and a `continuum_sequences` counter that replaces the lease-token
   sequence. The calendar scheduling upgrade accepts `--from` versions 0.9.0
   through 0.10.0 on both databases. Earlier upgrades are PostgreSQL-only.
+  After the calendar upgrade, use `--from 0.11.0` for the run and result
+  identity columns on either database.
   """
   use Mix.Task
 
@@ -56,6 +59,11 @@ defmodule Mix.Tasks.Continuum.Gen.Migration do
 
   @calendar_upgrades ~w(0.9.0 0.9.1 0.9.2 0.9.3 0.9.4 0.9.5 0.9.6 0.10.0)
 
+  defp migration(_dialect, "0.11.0", repo) do
+    name = "add_continuum_run_and_result_identities"
+    {name, identity_source("#{inspect(repo)}.Migrations.#{camelize(name)}")}
+  end
+
   defp migration(dialect, version, repo)
        when version in @calendar_upgrades or (dialect == :postgres and version == "0.8.5") do
     name = "add_continuum_cron_schedules"
@@ -70,7 +78,7 @@ defmodule Mix.Tasks.Continuum.Gen.Migration do
   defp migration(:sqlite, version, _repo) do
     Mix.raise(
       "Continuum upgrade migrations (--from #{version}) are PostgreSQL-only; " <>
-        "SQLite upgrades require 0.9.x or 0.10.0"
+        "SQLite upgrades require 0.9.x, 0.10.0 or 0.11.0"
     )
   end
 
@@ -109,7 +117,7 @@ defmodule Mix.Tasks.Continuum.Gen.Migration do
   defp migration(version, _repo) do
     Mix.raise(
       "unsupported Continuum upgrade source #{inspect(version)}; " <>
-        "supported: 0.6.1, 0.6.4, 0.7.1, 0.7.2, 0.8.1, 0.8.5, 0.9.x, 0.10.0"
+        "supported: 0.6.1, 0.6.4, 0.7.1, 0.7.2, 0.8.1, 0.8.5, 0.9.x, 0.10.0, 0.11.0"
     )
   end
 
@@ -162,6 +170,7 @@ defmodule Mix.Tasks.Continuum.Gen.Migration do
 
         create table(:continuum_runs, primary_key: false, options: "WITH (fillfactor = 70)") do
           add :id, :uuid, primary_key: true
+          add :start_id, :bytea, null: false, default: fragment("uuid_send(gen_random_uuid())")
           add :workflow, :text, null: false
           add :version_hash, :bytea, null: false
           add :namespace, :text, null: false, default: "default"
@@ -407,6 +416,7 @@ defmodule Mix.Tasks.Continuum.Gen.Migration do
           add :activity_module, :text, null: false
           add :idempotency_key, :text, null: false
           add :run_id, :uuid, null: false
+          add :task_id, :uuid
           add :seq, :bigint, null: false
           add :result, :bytea, null: false
           add :completed_at, :utc_datetime_usec, null: false, default: fragment("now()")
@@ -862,6 +872,33 @@ defmodule Mix.Tasks.Continuum.Gen.Migration do
   end
 
   @doc false
+  def identity_source(module_name) do
+    """
+    defmodule #{module_name} do
+      use Ecto.Migration
+
+      def up do
+        if repo().__adapter__() == Ecto.Adapters.Postgres do
+          execute "ALTER TABLE continuum_runs ADD COLUMN start_id BYTEA NOT NULL DEFAULT uuid_send(gen_random_uuid())"
+          execute "ALTER TABLE continuum_activity_results ADD COLUMN task_id UUID"
+        else
+          # SQLite cannot add a column with a nonconstant default. New
+          # starts generate their identity in the Run schema.
+          execute "ALTER TABLE continuum_runs ADD COLUMN start_id BLOB"
+          execute "UPDATE continuum_runs SET start_id = randomblob(16)"
+          execute "ALTER TABLE continuum_activity_results ADD COLUMN task_id TEXT"
+        end
+      end
+
+      def down do
+        execute "ALTER TABLE continuum_activity_results DROP COLUMN task_id"
+        execute "ALTER TABLE continuum_runs DROP COLUMN start_id"
+      end
+    end
+    """
+  end
+
+  @doc false
   def calendar_source(module_name) do
     """
     defmodule #{module_name} do
@@ -973,6 +1010,7 @@ defmodule Mix.Tasks.Continuum.Gen.Migration do
     """
     CREATE TABLE continuum_runs (
       id TEXT NOT NULL PRIMARY KEY,
+      start_id BLOB NOT NULL DEFAULT (randomblob(16)),
       workflow TEXT NOT NULL,
       version_hash BLOB NOT NULL,
       namespace TEXT NOT NULL DEFAULT 'default',
@@ -1251,6 +1289,7 @@ defmodule Mix.Tasks.Continuum.Gen.Migration do
       activity_module TEXT NOT NULL,
       idempotency_key TEXT NOT NULL,
       run_id TEXT NOT NULL,
+      task_id TEXT,
       seq INTEGER NOT NULL,
       result BLOB NOT NULL,
       completed_at TEXT NOT NULL DEFAULT #{@sqlite_now},

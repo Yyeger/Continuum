@@ -59,11 +59,13 @@ defmodule Continuum.RecurringSchedules do
          :ok <- DurableTerm.validate(input, :schedule_input),
          {:ok, metadata} <- Continuum.VersionRegistry.ensure_registered(workflow, instance),
          {:ok, attributes} <- attributes(Keyword.get(opts, :attributes, %{})) do
+      id = SQL.normalize_id(instance.repo, Keyword.get_lazy(opts, :id, &Ecto.UUID.generate/0))
+
       changeset =
         %RecurringSchedule{}
         |> Ecto.Changeset.change(
           Map.merge(settings, %{
-            id: Keyword.get_lazy(opts, :id, &Ecto.UUID.generate/0),
+            id: id,
             workflow: metadata.workflow_string,
             version_hash: metadata.version_hash,
             input: :erlang.term_to_binary(input),
@@ -87,7 +89,7 @@ defmodule Continuum.RecurringSchedules do
   def get(id, opts \\ []) do
     with {:ok, instance} <- repo_instance(opts),
          {:ok, query} <- NamespacePrecondition.scope(RecurringSchedule, opts) do
-      case instance.repo.get(query, id) do
+      case instance.repo.get(query, SQL.normalize_id(instance.repo, id)) do
         nil -> {:error, :not_found}
         row -> {:ok, decode(row)}
       end
@@ -106,6 +108,8 @@ defmodule Continuum.RecurringSchedules do
   def set_state(id, state, opts) when state in [:active, :paused] do
     with {:ok, instance} <- repo_instance(opts),
          {:ok, query} <- NamespacePrecondition.scope(RecurringSchedule, opts) do
+      id = SQL.normalize_id(instance.repo, id)
+
       case instance.repo.update_all(where(query, [s], s.id == ^id),
              set: [state: Atom.to_string(state)]
            ) do
@@ -119,6 +123,8 @@ defmodule Continuum.RecurringSchedules do
   def occurrences(id, opts \\ []) do
     with {:ok, instance} <- repo_instance(opts),
          {:ok, query} <- NamespacePrecondition.scope(Schedule, opts) do
+      id = SQL.normalize_id(instance.repo, id)
+
       page(
         instance.repo,
         where(query, [s], s.recurring_schedule_id == ^id),
@@ -336,11 +342,16 @@ defmodule Continuum.RecurringSchedules do
   defp attributes(_), do: {:error, :invalid_attributes}
 
   defp decode(row) do
-    row
-    |> Map.from_struct()
-    |> Map.delete(:__meta__)
-    |> Map.put(:every_ms, if(is_nil(row.cron_expression), do: row.every_ms))
-    |> Map.update!(:input, &DurableTerm.decode!/1)
+    definition =
+      row
+      |> Map.from_struct()
+      |> Map.delete(:__meta__)
+      |> Map.put(:every_ms, if(is_nil(row.cron_expression), do: row.every_ms))
+
+    case DurableTerm.decode(row.input) do
+      {:ok, input} -> %{definition | input: input}
+      {:error, error} -> Map.merge(definition, %{input: nil, input_error: error.kind})
+    end
   end
 
   defp page(repo, query, opts, decode) do
@@ -349,7 +360,8 @@ defmodule Continuum.RecurringSchedules do
     if not is_integer(limit) or limit not in 1..100,
       do: raise(ArgumentError, "limit must be 1–100")
 
-    query = if opts[:cursor], do: where(query, [s], s.id > ^opts[:cursor]), else: query
+    cursor = SQL.normalize_id(repo, opts[:cursor])
+    query = if cursor, do: where(query, [s], s.id > ^cursor), else: query
     rows = repo.all(from(s in query, order_by: [asc: s.id], limit: ^(limit + 1)))
     entries = Enum.take(rows, limit)
     cursor = if length(rows) > limit, do: List.last(entries).id, else: nil
@@ -357,6 +369,7 @@ defmodule Continuum.RecurringSchedules do
   end
 
   defp repo_instance(opts) do
+    Continuum.Runtime.Context.reject_read_only!(:recurring_schedule)
     instance = Instance.lookup(Keyword.get(opts, :instance, Continuum))
     if instance.repo, do: {:ok, instance}, else: {:error, :repo_not_configured}
   end

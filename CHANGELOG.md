@@ -47,7 +47,24 @@
 - Give pending cancellations priority after lease expiry, including runs
   waiting on future timers. Unreadable workflow inputs no longer block a batch.
 
-These fixes require no additional migration after v0.11.0.
+- Bind lease adoption and signal validation to the physical run start.
+  Recheck a successor's signal contract when its version changes. A parent
+  can pass an already completed child's reference to its successor.
+- Exclude pending cancellations from activity claims and check again at
+  startup. Defer unreadable tasks without using an attempt or stalling peers.
+- Recheck the journal during long awaits, freeze named query answers on
+  suspension and prevent lifecycle operations during read-only replay.
+- Preserve `nil` in signal mailboxes and keyed activity results. Track the
+  originating task for pruning and use database time for result writes and
+  schedule retries.
+- Normalize raw UUIDs at ingress, isolate unreadable recurring inputs,
+  handle calendar rollbacks across midnight, refresh Observer links using
+  canonical IDs and inherit parent namespaces in memory.
+
+**Database upgrade required.** On PostgreSQL and SQLite, follow the
+[upgrade instructions](guides/schedules.md#upgrade-an-existing-installation)
+before running this revision. Existing v0.11.0 installations need the
+`--from 0.11.0` migration.
 
 ## v0.11.0 — 2026-12-12 — Cron and timezone-aware schedules
 

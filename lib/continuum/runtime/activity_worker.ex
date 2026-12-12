@@ -122,7 +122,7 @@ defmodule Continuum.Runtime.ActivityWorker do
   def execute(task) do
     started_at = System.monotonic_time(:millisecond)
 
-    case renew_task_lease(task) do
+    case renew_task_lease(task, :start) do
       :ok ->
         heartbeat = start_task_lease_heartbeat(task)
 
@@ -136,17 +136,7 @@ defmodule Continuum.Runtime.ActivityWorker do
               fail(task, :attempts_exhausted, started_at)
             else
               emit_started(task)
-
-              case idempotency_hit(task) do
-                {:hit, result} ->
-                  complete(task, result, started_at, idempotency_hit?: true)
-
-                :miss ->
-                  case run_activity(task) do
-                    {:ok, result} -> complete_durable(task, result, started_at)
-                    {:error, error} -> fail_or_retry(task, error, started_at)
-                  end
-              end
+              execute_attempt(task, idempotency_hit(task), started_at)
             end
           end)
         after
@@ -156,11 +146,41 @@ defmodule Continuum.Runtime.ActivityWorker do
         :ok
 
       :lost ->
+        # A cancellation request can arrive after claim and before startup.
+        # Release only this claim, leaving the cancellation to discard it.
+        update_own_task(task, "available", true)
+
         Logger.warning(
-          "Continuum activity task #{task.id} lease no longer held by #{task.lease_owner}; skipping execution"
+          "Continuum activity task #{task.id} cancelled or lease no longer held by #{task.lease_owner}; skipping execution"
         )
 
         :ok
+    end
+  end
+
+  # Telemetry and the cache lookup can both take time. Recheck immediately
+  # before launching user code, including activities without a context.
+  defp execute_attempt(task, cached, started_at) do
+    case activity_context_state(ActivityContext.from_task(task)) do
+      :active ->
+        execute_active(task, cached, started_at)
+
+      :cancelled ->
+        update_own_task(task, "available", true)
+
+      :lease_lost ->
+        :ok
+    end
+  end
+
+  defp execute_active(task, {:hit, result}, started_at) do
+    complete(task, result, started_at, idempotency_hit?: true)
+  end
+
+  defp execute_active(task, :miss, started_at) do
+    case run_activity(task) do
+      {:ok, result} -> complete_durable(task, result, started_at)
+      {:error, error} -> fail_or_retry(task, error, started_at)
     end
   end
 
@@ -178,7 +198,7 @@ defmodule Continuum.Runtime.ActivityWorker do
   # executing. A crashed worker's task therefore expires within one TTL and
   # the steady-state sweep rescues it promptly, instead of waiting out a
   # one-shot timeout + margin extension (minutes for long activities).
-  defp renew_task_lease(task) do
+  defp renew_task_lease(task, phase) do
     repo = task.instance.repo
 
     {expires_sql, expires_params} =
@@ -199,6 +219,7 @@ defmodule Continuum.Runtime.ActivityWorker do
       AND state = 'leased'
       AND lease_owner = $3
       AND attempt = $4
+      #{start_guard(phase)}
     """
 
     params = [task.id, task.run_id, task.lease_owner, task.attempt] ++ expires_params
@@ -213,6 +234,20 @@ defmodule Continuum.Runtime.ActivityWorker do
       {:error, reason} ->
         raise "Continuum activity task lease renewal failed: #{inspect(reason)}"
     end
+  end
+
+  # Already executing activities keep their lease until cancellation commits.
+  defp start_guard(:heartbeat), do: ""
+
+  defp start_guard(:start) do
+    """
+    AND EXISTS (
+      SELECT 1 FROM continuum_runs AS r
+      WHERE r.id = continuum_activity_tasks.run_id
+        AND r.state IN ('running', 'suspended')
+        AND r.cancel_requested_at IS NULL
+    )
+    """
   end
 
   # Public for tests only: the transient-vs-lost renewal classification is
@@ -250,7 +285,7 @@ defmodule Continuum.Runtime.ActivityWorker do
   end
 
   defp safe_renew_task_lease(task) do
-    renew_task_lease(task)
+    renew_task_lease(task, :heartbeat)
   rescue
     error ->
       # Only a renewal CAS miss (`:lost`) is authoritative — the lease is gone

@@ -143,6 +143,21 @@ defmodule Continuum.CronSchedulesTest do
              Cron.due(definition, ~U[2024-10-27 01:15:00Z], 25)
   end
 
+  test "coalescing includes the first midnight when clocks roll back to the previous day" do
+    definition = %{
+      cron_expression: "0 0 * * *",
+      time_zone: "America/St_Johns",
+      missed_policy: "skip",
+      next_occurrence_at: ~U[2006-10-27 02:30:00.000000Z]
+    }
+
+    # 23:15 on October 28 after the first October 29 midnight.
+    now = ~U[2006-10-29 02:45:00.000000Z]
+
+    assert {:ok, [~U[2006-10-29 02:30:00.000000Z]], ~U[2006-10-30 03:30:00.000000Z]} =
+             Cron.due(definition, now, 10)
+  end
+
   test "coalescing pauses on a transient ambiguity lookup error without emitting an older slot",
        %{
          opts: opts,

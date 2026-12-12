@@ -9,6 +9,8 @@ defmodule Continuum.WorkflowQuery do
 
   def run(id, name, opts)
       when is_binary(id) and is_atom(name) and not is_nil(name) and is_list(opts) do
+    Continuum.Runtime.Context.reject_read_only!(:query)
+
     with {:ok, opts} <- Keyword.validate(opts, @options),
          true <- is_boolean(Keyword.get(opts, :snapshot, true)),
          {:ok, namespace} <- NamespacePrecondition.from_options(opts) do

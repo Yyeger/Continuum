@@ -44,8 +44,9 @@ defmodule Continuum.Workflow do
       decision = await signal(:review)
       set_query(:order_status, decision)
 
-  The last call reached by replay wins, including when a later effect is
-  pending. The value expression runs in ordinary workflow code and must be
+  The last call before replay completes, suspends or continues wins. An
+  `after` block unwinding a suspension or continuation cannot change that
+  answer. The value expression runs in ordinary workflow code and must be
   deterministic. This function always returns `:ok`. It emits no journal
   event, runs no callback and cannot tell the workflow if it is being queried.
   """
@@ -56,7 +57,7 @@ defmodule Continuum.Workflow do
       nil ->
         raise Continuum.NotInWorkflowError, "set_query/2 requires a workflow"
 
-      %{query_name: ^name} = ctx ->
+      %{query_name: ^name, suspending: nil} = ctx ->
         Continuum.Runtime.Context.put(%{ctx | query_answer: {:ok, value}})
 
       _ ->

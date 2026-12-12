@@ -24,13 +24,27 @@ defmodule Continuum.Runtime.ActivityWorker.Dispatcher do
   @default_batch_size 10
   @default_ttl_seconds 30
   @default_backpressure_jitter_ms 250
+  @unreadable_backoff_seconds 5
 
-  # Claimable task predicate for SQLite statements; `?1` is the current time.
+  # A cancellation claim can briefly give the run a live lease. Discovery,
+  # Oban and the built-in executor must all reject that run until cancelled.
+  @postgres_claimable """
+  t.state = 'available'
+      AND t.available_at <= clock_timestamp()
+      AND (t.lease_owner IS NULL OR t.lease_expires_at < now())
+      AND r.state IN ('running', 'suspended')
+      AND r.cancel_requested_at IS NULL
+      AND r.lease_token IS NOT NULL
+      AND r.lease_expires_at > now()\
+  """
+
+  # SQLite binds the current time as `?1`.
   @sqlite_claimable """
   t.state = 'available'
       AND t.available_at <= ?1
       AND (t.lease_owner IS NULL OR t.lease_expires_at < ?1)
       AND r.state IN ('running', 'suspended')
+      AND r.cancel_requested_at IS NULL
       AND r.lease_token IS NOT NULL
       AND r.lease_expires_at > ?1\
   """
@@ -97,7 +111,7 @@ defmodule Continuum.Runtime.ActivityWorker.Dispatcher do
 
     case result do
       {:ok, [row]} ->
-        {:ok, instance |> decode_claim(row) |> Map.put(:executor, :oban)}
+        decode_claim(instance, row, :oban)
 
       {:ok, []} ->
         classify_claim_miss(instance, task_id, expected_attempt)
@@ -118,13 +132,8 @@ defmodule Continuum.Runtime.ActivityWorker.Dispatcher do
       FROM continuum_activity_tasks AS t
       JOIN continuum_runs AS r ON r.id = t.run_id
       WHERE t.id = $1::text::uuid
-        AND t.state = 'available'
         AND t.attempt = $2
-        AND t.available_at <= clock_timestamp()
-        AND (t.lease_owner IS NULL OR t.lease_expires_at < now())
-        AND r.state IN ('running', 'suspended')
-        AND r.lease_token IS NOT NULL
-        AND r.lease_expires_at > now()
+        AND #{@postgres_claimable}
       FOR UPDATE SKIP LOCKED
     )
     UPDATE continuum_activity_tasks AS t
@@ -317,8 +326,12 @@ defmodule Continuum.Runtime.ActivityWorker.Dispatcher do
 
         true ->
           case claim_queue(instance, owner, queue, limit, ttl_seconds) do
-            {:ok, tasks} -> {:cont, {:ok, claimed ++ tasks, remaining - length(tasks)}}
-            {:error, reason} -> {:halt, {:error, reason}}
+            {:ok, tasks} ->
+              {:cont, {:ok, claimed ++ tasks, remaining - length(tasks)}}
+
+            {:error, reason} ->
+              Enum.each(claimed, &release_unstarted_task/1)
+              {:halt, {:error, reason}}
           end
       end
     end)
@@ -365,12 +378,7 @@ defmodule Continuum.Runtime.ActivityWorker.Dispatcher do
     SELECT t.queue
     FROM continuum_activity_tasks AS t
     JOIN continuum_runs AS r ON r.id = t.run_id
-    WHERE t.state = 'available'
-      AND t.available_at <= clock_timestamp()
-      AND (t.lease_owner IS NULL OR t.lease_expires_at < now())
-      AND r.state IN ('running', 'suspended')
-      AND r.lease_token IS NOT NULL
-      AND r.lease_expires_at > now()
+    WHERE #{@postgres_claimable}
     GROUP BY t.queue
     ORDER BY max(t.priority) DESC, min(t.available_at), t.queue
     """
@@ -390,10 +398,7 @@ defmodule Continuum.Runtime.ActivityWorker.Dispatcher do
 
     case result do
       {:ok, rows} ->
-        tasks =
-          rows
-          |> Enum.map(&decode_claim(instance, &1))
-          |> Enum.map(&Map.put(&1, :executor, :builtin))
+        tasks = for row <- rows, {:ok, task} <- [decode_claim(instance, row, :builtin)], do: task
 
         {:ok, tasks}
 
@@ -426,13 +431,8 @@ defmodule Continuum.Runtime.ActivityWorker.Dispatcher do
              )::bigint AS queue_age_ms
       FROM continuum_activity_tasks AS t
       JOIN continuum_runs AS r ON r.id = t.run_id
-      WHERE t.state = 'available'
-        AND t.queue = $4
-        AND t.available_at <= clock_timestamp()
-        AND (t.lease_owner IS NULL OR t.lease_expires_at < now())
-        AND r.state IN ('running', 'suspended')
-        AND r.lease_token IS NOT NULL
-        AND r.lease_expires_at > now()
+      WHERE t.queue = $4
+        AND #{@postgres_claimable}
       ORDER BY t.priority DESC, t.available_at, t.scheduled_at, t.id
       FOR UPDATE SKIP LOCKED
       LIMIT $2
@@ -461,12 +461,7 @@ defmodule Continuum.Runtime.ActivityWorker.Dispatcher do
            SELECT t.id::text, t.attempt, t.queue, t.priority
            FROM continuum_activity_tasks AS t
            JOIN continuum_runs AS r ON r.id = t.run_id
-           WHERE t.state = 'available'
-             AND t.available_at <= clock_timestamp()
-             AND (t.lease_owner IS NULL OR t.lease_expires_at < now())
-             AND r.state IN ('running', 'suspended')
-             AND r.lease_token IS NOT NULL
-             AND r.lease_expires_at > now()
+           WHERE #{@postgres_claimable}
            ORDER BY t.priority DESC, t.available_at, t.scheduled_at, t.id
            LIMIT $1
            """, [batch_size]}
@@ -494,35 +489,49 @@ defmodule Continuum.Runtime.ActivityWorker.Dispatcher do
     end
   end
 
-  defp decode_claim(instance, [
-         id,
-         run_id,
-         seq,
-         encoded_task,
-         attempt,
-         lease_owner,
-         run_lease_token,
-         queue_age_ms,
-         queue,
-         priority
-       ]) do
-    task =
-      encoded_task
-      |> decode_term()
-      |> Map.merge(%{
-        id: id,
-        run_id: run_id,
-        instance: instance,
-        seq: seq,
-        attempt: attempt,
-        lease_owner: lease_owner,
-        run_lease_token: run_lease_token,
-        queue_age_ms: queue_age_ms,
-        queue: queue,
-        priority: priority
-      })
+  defp decode_claim(
+         instance,
+         [
+           id,
+           run_id,
+           seq,
+           encoded_task,
+           attempt,
+           lease_owner,
+           run_lease_token,
+           queue_age_ms,
+           queue,
+           priority
+         ],
+         executor
+       ) do
+    claim = %{
+      id: id,
+      run_id: run_id,
+      instance: instance,
+      executor: executor,
+      seq: seq,
+      attempt: attempt,
+      lease_owner: lease_owner,
+      run_lease_token: run_lease_token,
+      queue_age_ms: queue_age_ms,
+      queue: queue,
+      priority: priority
+    }
 
-    task
+    # Keep the lease authority outside the serialized payload. Even a row
+    # that cannot be read on this node can be released without an attempt.
+    case is_binary(encoded_task) && DurableTerm.decode(encoded_task) do
+      {:ok, %{mfa: {mod, fun, args}} = task}
+      when is_atom(mod) and is_atom(fun) and is_list(args) ->
+        {:ok, Map.merge(task, claim)}
+
+      _unreadable ->
+        release_unstarted_task(claim, @unreadable_backoff_seconds)
+        emit_claim_rejected(instance, lease_owner, claim, :unreadable_task)
+        Logger.warning("Continuum deferred unreadable activity task #{id} for run #{run_id}")
+        :not_available
+    end
   end
 
   defp start_workers(tasks) do
@@ -546,9 +555,11 @@ defmodule Continuum.Runtime.ActivityWorker.Dispatcher do
         Logger.error("Activity worker failed to start #{task.id}: #{inspect(reason)}")
         {:error, reason}
     end
+  catch
+    :exit, reason -> {:error, reason}
   end
 
-  defp release_unstarted_task(task) do
+  defp release_unstarted_task(task, delay_seconds \\ 0) do
     repo = task.instance.repo
 
     {sql, params} =
@@ -557,16 +568,18 @@ defmodule Continuum.Runtime.ActivityWorker.Dispatcher do
           {"""
            UPDATE continuum_activity_tasks
            SET state = 'available',
-               available_at = clock_timestamp(),
+               available_at = clock_timestamp() + make_interval(secs => $4),
                lease_owner = NULL,
                lease_expires_at = NULL
            WHERE id = $1::text::uuid
              AND state = 'leased'
              AND lease_owner = $2
              AND attempt = $3
-           """, [task.id, task.lease_owner, task.attempt]}
+           """, [task.id, task.lease_owner, task.attempt, delay_seconds]}
 
         :sqlite ->
+          available_at = SQL.add_utc(SQL.utc_now(), delay_seconds, :second)
+
           {"""
            UPDATE continuum_activity_tasks
            SET state = 'available',
@@ -577,7 +590,7 @@ defmodule Continuum.Runtime.ActivityWorker.Dispatcher do
              AND state = 'leased'
              AND lease_owner = ?2
              AND attempt = ?3
-           """, [task.id, task.lease_owner, task.attempt, SQL.timestamp(repo, SQL.utc_now())]}
+           """, [task.id, task.lease_owner, task.attempt, SQL.timestamp(repo, available_at)]}
       end
 
     case repo.query(sql, params) do
@@ -663,11 +676,7 @@ defmodule Continuum.Runtime.ActivityWorker.Dispatcher do
     SELECT COUNT(*), MIN(t.scheduled_at)
     FROM continuum_activity_tasks AS t
     JOIN continuum_runs AS r ON r.id = t.run_id
-    WHERE t.state = 'available'
-      AND t.available_at <= ?1
-      AND r.state IN ('running', 'suspended')
-      AND r.lease_token IS NOT NULL
-      AND r.lease_expires_at > ?1
+    WHERE #{@sqlite_claimable}
     """
 
     case instance.repo.query(sql, [SQL.timestamp(instance.repo, now)]) do
@@ -697,11 +706,7 @@ defmodule Continuum.Runtime.ActivityWorker.Dispatcher do
            )::bigint
     FROM continuum_activity_tasks AS t
     JOIN continuum_runs AS r ON r.id = t.run_id
-    WHERE t.state = 'available'
-      AND t.available_at <= clock_timestamp()
-      AND r.state IN ('running', 'suspended')
-      AND r.lease_token IS NOT NULL
-      AND r.lease_expires_at > now()
+    WHERE #{@postgres_claimable}
     """
 
     case instance.repo.query(sql) do
@@ -791,9 +796,6 @@ defmodule Continuum.Runtime.ActivityWorker.Dispatcher do
   defp owner(instance) do
     "#{node()}/#{instance.name}/#{inspect(self())}:activity"
   end
-
-  defp decode_term(binary) when is_binary(binary), do: DurableTerm.decode!(binary)
-  defp decode_term(other), do: other
 
   defp schedule_poll(interval_ms) do
     Process.send_after(self(), :poll, interval_ms)

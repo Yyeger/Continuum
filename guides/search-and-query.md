@@ -3,7 +3,9 @@
 ## Named workflow queries
 
 Use `set_query/2` inside a workflow to expose business state. Each call
-returns `:ok`. The most recent assignment reached during replay wins.
+returns `:ok`. The most recent assignment before replay completes, suspends
+or continues wins. Assignments from an `after` block are ignored while the
+workflow unwinds a suspension or continuation.
 
 ```elixir
 defmodule MyApp.OrderReview do

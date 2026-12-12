@@ -24,6 +24,8 @@ defmodule Continuum.Runtime.SignalRouter do
   import Continuum.Runtime.Journal, only: [is_durable_journal: 1]
 
   alias Continuum.{Runtime.Engine, Runtime.Instance, Runtime.Journal, Runtime.SQL, Telemetry}
+  alias Continuum.Runtime.NamespacePrecondition
+  alias Continuum.SignalContract
 
   @listener_retry_ms 5_000
   @catch_up_interval_ms 30_000
@@ -59,10 +61,21 @@ defmodule Continuum.Runtime.SignalRouter do
     instance = Instance.lookup(Keyword.get(opts, :instance, Continuum))
     journal = Keyword.get(opts, :journal, Instance.journal(instance))
 
-    with {:ok, run_id} <-
-           Continuum.Runtime.NamespacePrecondition.resolve(instance, journal, run_id, opts),
+    deliver_to_run(journal, instance, run_id, name, payload, opts)
+  end
+
+  defp deliver_to_run(journal, instance, run_id, name, payload, opts)
+       when is_durable_journal(journal) do
+    with {:ok, namespace} <- NamespacePrecondition.from_options(opts),
+         {:ok, run} <- journal.signal_target(instance, run_id, namespace) do
+      validate_and_deliver(journal, instance, run, name, payload, opts)
+    end
+  end
+
+  defp deliver_to_run(journal, instance, run_id, name, payload, opts) do
+    with {:ok, run_id} <- NamespacePrecondition.resolve(instance, journal, run_id, opts),
          :ok <-
-           Continuum.SignalContract.validate_delivery(
+           SignalContract.validate_delivery(
              instance,
              journal,
              run_id,
@@ -70,16 +83,19 @@ defmodule Continuum.Runtime.SignalRouter do
              payload,
              opts[:namespace]
            ) do
-      case journal do
-        journal when is_durable_journal(journal) ->
-          deliver_durable(journal, instance, run_id, name, payload, opts)
+      if journal == Journal.InMemory,
+        do: deliver_local(instance, run_id, name, payload, opts),
+        else: deliver_custom(journal, instance, run_id, name, payload, opts)
+    end
+  end
 
-        Journal.InMemory ->
-          deliver_local(instance, run_id, name, payload, opts)
-
-        custom_journal ->
-          deliver_custom(custom_journal, instance, run_id, name, payload, opts)
-      end
+  # User validators may block. Run them outside the write transaction, then
+  # bind the locked delivery to the exact start and contract we inspected.
+  defp validate_and_deliver(journal, instance, run, name, payload, opts) do
+    with {:ok, contracts} <- SignalContract.contracts_for_version(run.workflow, run.version_hash),
+         :ok <- SignalContract.validate(contracts, name, payload) do
+      opts = Keyword.put(opts, :validated_run, run)
+      deliver_durable(journal, instance, run.id, name, payload, opts)
     end
   end
 
@@ -171,6 +187,9 @@ defmodule Continuum.Runtime.SignalRouter do
 
       {:ok, _delivered_run_id, :duplicate} ->
         {:ok, :duplicate}
+
+      {:error, {:revalidate_signal, successor}} ->
+        validate_and_deliver(journal, instance, successor, name, payload, opts)
 
       {:error, _reason} = error ->
         error

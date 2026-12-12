@@ -27,7 +27,7 @@ The [script](https://github.com/Yyeger/Continuum/blob/main/examples/sqlite_quick
 creates a SQLite repo, applies the generated schema, starts a named runtime,
 queries the pending review, sends an approval and checks the updated answer.
 Run it again to add another review to `tmp/quickstart.sqlite3`. The script
-also upgrades quickstart files created by v0.9.6 or v0.10.0.
+also upgrades quickstart files created by v0.9.6, v0.10.0 or v0.11.0.
 
 ## Install
 
@@ -111,9 +111,9 @@ mix ecto.migrate
 The generator detects the SQLite adapter and writes the SQLite schema: the
 same tables and partial indexes, a single `continuum_events` table, and a
 `continuum_sequences` counter in place of the PostgreSQL lease-token sequence.
-For an existing SQLite installation on v0.9.x or v0.10.0, use the
-[calendar schedule upgrade](schedules.md#upgrade-an-existing-installation)
-before starting the v0.11 runtime.
+For an existing SQLite installation on v0.9.x, v0.10.0 or v0.11.0, follow the
+[schema upgrade](schedules.md#upgrade-an-existing-installation)
+before starting the updated runtime.
 
 ## How the runtime adapts
 

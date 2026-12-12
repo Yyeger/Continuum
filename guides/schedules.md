@@ -112,8 +112,13 @@ terminal schedule is never retried automatically.
 
 ## Upgrade an existing installation
 
-Run the v0.11 schema migration on **both PostgreSQL and SQLite** before starting
-the updated runtime. For example, from v0.10.0 run
+Fresh installations include the current schema. Existing PostgreSQL and
+SQLite installations must apply the migrations below before starting this
+revision. Stop workers and writers during the upgrade. In particular, an
+older worker can still hand a new lease to a process from a previous start.
+
+**If your database predates v0.11.0**, apply the calendar migration first.
+For example, from v0.10.0 run
 
 ```bash
 mix continuum.gen.migration --from 0.10.0 --repo MyApp.Repo
@@ -126,6 +131,22 @@ A fresh schema and the PostgreSQL `--from 0.8.1` generator include these
 columns already. Existing interval definitions keep their exact UTC cursors
 and cadence. The migration adds the cron expression, time zone and generation
 error to each definition. Workflow journals and snapshots remain unchanged.
+
+**From the v0.11.0 schema**, add run and activity result identities.
+
+```bash
+mix continuum.gen.migration --from 0.11.0 --repo MyApp.Repo
+mix ecto.migrate
+mix continuum.doctor --repo MyApp.Repo
+```
+
+The migration assigns a fresh identity to each existing run. Allow time for
+the database to write the run table. New cached activity results record
+their originating task ID. Existing results keep their previous ownership
+checks because the migration cannot reliably reconstruct that ID.
+If an older SQLite application supplied raw 16-byte UUIDs, check for
+collisions with textual IDs before reusing them. The migration leaves
+existing identifiers unchanged.
 
 **Upgrade all schedule runners before creating cron definitions.** Older
 runners read only the legacy interval column and would treat a calendar rule
