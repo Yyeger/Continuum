@@ -220,6 +220,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
                       <p>This reopens the failed run and schedules a new task. Check for external side effects before retrying.</p>
                       <p>Operator <strong>{@retry_plan.operator}</strong> · {@retry_plan.reason}</p>
                       <p>Timeout {@retry_plan.retry_policy.timeout_ms} ms</p>
+                      <p :if={Map.get(@retry_plan.retry_policy, :heartbeat_timeout_ms)}>Heartbeat timeout {@retry_plan.retry_policy.heartbeat_timeout_ms} ms</p>
                       <pre>{Continuum.Observer.pretty(@retry_plan.retry_policy.retry)}</pre>
                     </div>
                     <button id="co-confirm-retry" phx-click="confirm-retry">Confirm retry</button>

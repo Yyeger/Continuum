@@ -106,7 +106,11 @@ Long-running activities can opt into a runtime context:
 
 ```elixir
 defmodule MyApp.Export do
-  use Continuum.Activity, context: true, timeout: {:hours, 1}
+  use Continuum.Activity,
+    context: true,
+    timeout: {:hours, 1},
+    heartbeat_timeout: {:seconds, 30},
+    retry: [max_attempts: 3]
 
   def run(context, records) do
     records
@@ -130,6 +134,32 @@ the latest details are retained. The update is fenced by task owner and attempt;
 it returns `{:error, :cancelled}` or `{:error, :lease_lost}` when progress is no
 longer authoritative. Health reports and Observer run details expose the latest
 heartbeat through the configured payload redactor.
+
+### Detecting stalled work
+
+With the example above, a durable attempt must report progress within 30
+seconds of starting and again within 30 seconds of each successful heartbeat.
+The worker measures elapsed time with a monotonic clock. Automatic lease
+renewal keeps ownership of the task and never resets the progress deadline.
+The one-hour attempt deadline still applies even if progress continues.
+
+When progress stops, the worker stops the activity body and records
+`:heartbeat_timeout` through the usual retry or failure path. Each retry
+starts with a fresh progress deadline. The old attempt cannot commit a late
+result. An external upload can still finish after its caller stops, so keep
+external operations idempotent.
+
+`heartbeat_timeout` defaults to `nil` (disabled). It requires `context: true`
+and accepts a positive millisecond count or duration tuple shorter than
+`timeout`. Override it at an `activity/2` call site, or pass
+`heartbeat_timeout: nil` there to turn it off. A manual retry inherits the
+stored deadline unless its replacement policy overrides it. Tasks scheduled
+before v0.9.6 retain their original behavior. No migration is required.
+
+The built-in durable and Oban executors share this check. Inline tests
+validate heartbeat details and run synchronously without a worker timer.
+
+## Choosing a retry policy
 
 ```elixir
 defmodule MyApp.Activities.ChargeCard do

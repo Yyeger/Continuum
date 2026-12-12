@@ -44,6 +44,10 @@ defmodule Continuum.Runtime.ActivityWorker do
 
     case SQL.query(repo, sql, params) do
       {:ok, %{num_rows: 1}} ->
+        if listener = Map.get(context, :heartbeat_listener) do
+          send(listener, {listener, :progress, System.monotonic_time(:millisecond), nil})
+        end
+
         Telemetry.execute(
           [:continuum, :activity, :heartbeat],
           %{encoded_bytes: byte_size(encoded)},
@@ -389,10 +393,18 @@ defmodule Continuum.Runtime.ActivityWorker do
 
   defp run_activity(%{mfa: {mod, fun, args}, timeout_ms: timeout_ms} = task) do
     parent = self()
-    ref = make_ref()
+    ref = Process.alias()
+    heartbeat_ms = Map.get(task, :heartbeat_timeout_ms)
 
     args =
-      if Map.get(task, :context?, false), do: [ActivityContext.from_task(task) | args], else: args
+      if Map.get(task, :context?, false) do
+        listener = if heartbeat_ms, do: ref
+        [ActivityContext.from_task(task, listener) | args]
+      else
+        args
+      end
+
+    started_at = System.monotonic_time(:millisecond)
 
     {pid, monitor_ref} =
       spawn_monitor(fn ->
@@ -407,21 +419,66 @@ defmodule Continuum.Runtime.ActivityWorker do
             kind, reason -> {:error, {:activity_catch, kind, reason, __STACKTRACE__}}
           end
 
-        send(parent, {ref, result})
+        send(ref, {ref, :result, System.monotonic_time(:millisecond), result})
       end)
 
+    attempt = %{
+      pid: pid,
+      monitor: monitor_ref,
+      ref: ref,
+      deadline: started_at + timeout_ms,
+      heartbeat_ms: heartbeat_ms
+    }
+
+    try do
+      await_activity(attempt, started_at)
+    after
+      Process.unalias(ref)
+      Process.demonitor(monitor_ref, [:flush])
+      flush_attempt(ref)
+    end
+  end
+
+  # The worker owns both deadlines. Only a successful fenced progress write
+  # can advance the shorter one. Compare send times too: a descheduled worker
+  # can find a late result already in its mailbox when it wakes up.
+  defp await_activity(%{pid: pid, monitor: monitor_ref, ref: ref} = attempt, last_progress) do
+    {deadline, error} =
+      if attempt.heartbeat_ms && last_progress + attempt.heartbeat_ms < attempt.deadline do
+        {last_progress + attempt.heartbeat_ms, :heartbeat_timeout}
+      else
+        {attempt.deadline, :timeout}
+      end
+
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
     receive do
-      {^ref, result} ->
-        Process.demonitor(monitor_ref, [:flush])
+      {^ref, _kind, at, _value} when at >= deadline ->
+        stop_attempt(pid, error)
+
+      {^ref, :progress, at, _} ->
+        await_activity(attempt, max(at, last_progress))
+
+      {^ref, :result, _at, result} ->
         result
 
       {:DOWN, ^monitor_ref, :process, ^pid, reason} ->
         {:error, {:activity_exit, reason}}
     after
-      timeout_ms ->
-        Process.demonitor(monitor_ref, [:flush])
-        Process.exit(pid, :kill)
-        {:error, :timeout}
+      remaining -> stop_attempt(pid, error)
+    end
+  end
+
+  defp stop_attempt(pid, error) do
+    Process.exit(pid, :kill)
+    {:error, error}
+  end
+
+  defp flush_attempt(ref) do
+    receive do
+      {^ref, _, _, _} -> flush_attempt(ref)
+    after
+      0 -> :ok
     end
   end
 

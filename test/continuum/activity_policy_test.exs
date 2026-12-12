@@ -75,6 +75,10 @@ defmodule Continuum.ActivityPolicyTest do
       "retry: [jitter_ms: -1]",
       "retry: [max_backoff_ms: -1]",
       "retry: [unknown: true]",
+      "heartbeat_timeout: 500",
+      "context: true, heartbeat_timeout: -1",
+      "context: true, heartbeat_timeout: :infinity",
+      "context: true, timeout: 500, heartbeat_timeout: 500",
       "timeout: 0",
       "timeout: {:hours, 25}"
     ]
@@ -91,6 +95,13 @@ defmodule Continuum.ActivityPolicyTest do
         """)
       end
     end)
+  end
+
+  test "progress timeouts are opt-in and accept durations" do
+    assert Policy.normalize!([]).heartbeat_timeout_ms == nil
+
+    assert Policy.normalize!(context: true, heartbeat_timeout: {:seconds, 2}).heartbeat_timeout_ms ==
+             2_000
   end
 
   test "rejects an invalid retry horizon" do

@@ -4,11 +4,13 @@ defmodule Continuum.Activity.Context do
 
   Use `heartbeat/2` to persist bounded progress and `cancelled?/1` between
   chunks of external work to cooperate with workflow cancellation.
+  When `:heartbeat_timeout` is set, each successful heartbeat resets the
+  attempt's progress deadline. The overall timeout still applies.
   """
 
   @derive {Inspect, only: [:task_id, :run_id, :attempt, :mode]}
   @enforce_keys [:run_id, :instance, :mode]
-  defstruct [:task_id, :run_id, :attempt, :instance, :lease_owner, :mode]
+  defstruct [:task_id, :run_id, :attempt, :instance, :lease_owner, :mode, :heartbeat_listener]
 
   @type t :: %__MODULE__{
           task_id: binary(),
@@ -16,6 +18,7 @@ defmodule Continuum.Activity.Context do
           attempt: pos_integer(),
           instance: Continuum.Runtime.Instance.t(),
           lease_owner: binary() | nil,
+          heartbeat_listener: reference() | nil,
           mode: :durable | :inline
         }
 
@@ -44,13 +47,14 @@ defmodule Continuum.Activity.Context do
   end
 
   @doc false
-  def from_task(task) do
+  def from_task(task, heartbeat_listener \\ nil) do
     %__MODULE__{
       task_id: task.id,
       run_id: task.run_id,
       attempt: task.attempt,
       instance: task.instance,
       lease_owner: task.lease_owner,
+      heartbeat_listener: heartbeat_listener,
       mode: :durable
     }
   end

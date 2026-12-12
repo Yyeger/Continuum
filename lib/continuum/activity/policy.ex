@@ -29,7 +29,7 @@ defmodule Continuum.Activity.Policy do
     :timeout_ms,
     :idempotency_key
   ]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [heartbeat_timeout_ms: nil]
 
   @type t :: %__MODULE__{
           max_attempts: pos_integer(),
@@ -39,6 +39,7 @@ defmodule Continuum.Activity.Policy do
           max_backoff_ms: non_neg_integer(),
           max_retry_horizon_ms: pos_integer(),
           timeout_ms: pos_integer(),
+          heartbeat_timeout_ms: pos_integer() | nil,
           idempotency_key: binary() | nil
         }
 
@@ -62,7 +63,11 @@ defmodule Continuum.Activity.Policy do
 
     retry
     |> normalize_retry!()
-    |> Map.merge(%{timeout_ms: timeout_ms, idempotency_key: idempotency_key})
+    |> Map.merge(%{
+      timeout_ms: timeout_ms,
+      heartbeat_timeout_ms: heartbeat_timeout_ms!(opts, timeout_ms),
+      idempotency_key: idempotency_key
+    })
     |> then(&struct!(__MODULE__, &1))
     |> validate_retry_horizon!()
   end
@@ -166,6 +171,27 @@ defmodule Continuum.Activity.Policy do
 
   defp validate_idempotency_key!(key) do
     invalid!(:idempotency_key, key, "must be a binary or nil")
+  end
+
+  defp heartbeat_timeout_ms!(opts, timeout_ms) do
+    case Keyword.get(opts, :heartbeat_timeout) do
+      nil ->
+        nil
+
+      duration ->
+        ms = duration_ms!(duration, :heartbeat_timeout)
+        positive_integer!(:heartbeat_timeout, ms)
+
+        if Keyword.get(opts, :context) != true do
+          invalid!(:heartbeat_timeout, duration, "requires context: true")
+        end
+
+        if ms >= timeout_ms do
+          invalid!(:heartbeat_timeout, duration, "must be shorter than the attempt timeout")
+        end
+
+        ms
+    end
   end
 
   defp validate_retry_horizon!(%__MODULE__{} = policy) do

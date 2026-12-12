@@ -264,6 +264,9 @@ defmodule Continuum.ActivityOperations do
       Policy.normalize!(
         retry: Keyword.get(policy_opts, :retry, Map.get(source, :retry, max_attempts: 1)),
         timeout: Keyword.get(policy_opts, :timeout, Map.get(source, :timeout_ms, 30_000)),
+        context: Map.get(source, :context?, false),
+        heartbeat_timeout:
+          Keyword.get(policy_opts, :heartbeat_timeout, Map.get(source, :heartbeat_timeout_ms)),
         idempotency_key: Map.get(source, :idempotency_key)
       )
 
@@ -338,6 +341,7 @@ defmodule Continuum.ActivityOperations do
       mfa: Map.get(source, :mfa),
       retry_policy: Map.get(source, :retry),
       timeout_ms: Map.get(source, :timeout_ms),
+      heartbeat_timeout_ms: Map.get(source, :heartbeat_timeout_ms),
       scheduled_at: task.scheduled_at,
       available_at: task.available_at,
       result: decode(task.result),
@@ -380,6 +384,7 @@ defmodule Continuum.ActivityOperations do
     %{
       retry: Policy.retry_options(policy),
       timeout_ms: policy.timeout_ms,
+      heartbeat_timeout_ms: Map.get(policy, :heartbeat_timeout_ms),
       idempotency_key: policy.idempotency_key
     }
   end

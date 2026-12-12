@@ -1,8 +1,8 @@
 # Continuum roadmap
 
-The current package version is **0.9.5**. See [mix.exs](mix.exs) and
+The current package version is **0.9.6**. See [mix.exs](mix.exs) and
 the [changelog](CHANGELOG.md) for release notes and verification.
-Milestones from v0.9.6 through v1.0.0 are proposals.
+Milestones from v0.10.0 through v1.0.0 are proposals.
 
 ## v0.9.4 — Reliability and developer experience
 
@@ -127,7 +127,7 @@ safely do next?
 Keep authorization in the host application. Demonstrate the updated Observer
 in the README with fresh screenshots and a concise feature comparison.
 
-### v0.9.6 — Operational reliability and onboarding
+### v0.9.6 (implemented) — Operational reliability and onboarding
 
 - Add an opt-in activity heartbeat timeout so stalled work can be retried
   before its overall deadline. Distinguish application progress from automatic

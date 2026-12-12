@@ -411,6 +411,7 @@ defmodule Continuum.Runtime.Effect do
       opts: [],
       retry: Continuum.Activity.Policy.retry_options(policy),
       timeout_ms: policy.timeout_ms,
+      heartbeat_timeout_ms: policy.heartbeat_timeout_ms,
       idempotency_key: policy.idempotency_key,
       context?: activity_context?(mod),
       queue: activity_queue(mod, []),
@@ -871,6 +872,7 @@ defmodule Continuum.Runtime.Effect do
       opts: opts,
       retry: Continuum.Activity.Policy.retry_options(policy),
       timeout_ms: policy.timeout_ms,
+      heartbeat_timeout_ms: policy.heartbeat_timeout_ms,
       idempotency_key: policy.idempotency_key,
       context?: activity_context?(mod),
       queue: activity_queue(mod, opts),
@@ -1316,6 +1318,7 @@ defmodule Continuum.Runtime.Effect do
           opts: [],
           retry: Continuum.Activity.Policy.retry_options(policy),
           timeout_ms: policy.timeout_ms,
+          heartbeat_timeout_ms: policy.heartbeat_timeout_ms,
           idempotency_key: policy.idempotency_key,
           context?: activity_context?(mod),
           queue: activity_queue(mod, []),
@@ -1486,6 +1489,7 @@ defmodule Continuum.Runtime.Effect do
       opts: [],
       retry: Continuum.Activity.Policy.retry_options(policy),
       timeout_ms: policy.timeout_ms,
+      heartbeat_timeout_ms: policy.heartbeat_timeout_ms,
       idempotency_key: policy.idempotency_key,
       context?: activity_context?(mod),
       queue: activity_queue(mod, []),
@@ -2399,6 +2403,13 @@ defmodule Continuum.Runtime.Effect do
     Continuum.Activity.Policy.normalize!(
       retry: retry,
       timeout: timeout,
+      context: Map.get(metadata, :context?, false),
+      heartbeat_timeout:
+        Keyword.get(
+          opts,
+          :heartbeat_timeout,
+          Map.get(module_policy || %{}, :heartbeat_timeout_ms)
+        ),
       idempotency_key: idempotency_key
     )
   end
@@ -2431,7 +2442,9 @@ defmodule Continuum.Runtime.Effect do
   end
 
   defp activity_metadata(mod) do
-    if function_exported?(mod, :__continuum_activity__, 0),
+    # A worker may be the first process to run the module on a fresh node.
+    # Read its context and progress policy before persisting the task.
+    if Code.ensure_loaded?(mod) and function_exported?(mod, :__continuum_activity__, 0),
       do: mod.__continuum_activity__(),
       else: %{}
   end

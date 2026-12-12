@@ -27,6 +27,7 @@ defmodule ContinuumExampleOrders.Application do
           repo: ContinuumExampleOrders.Repo,
           workflow_modules: [
             ContinuumExampleOrders.OrderFlow,
+            ContinuumExampleOrders.ScheduledOrder,
             ContinuumExampleOrders.BatchOrders,
             ContinuumExampleOrders.SubscriptionFlow
           ]

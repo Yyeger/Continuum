@@ -224,7 +224,7 @@ Add Continuum and a Postgres driver to your dependencies:
 ```elixir
 def deps do
   [
-    {:continuum, "~> 0.9.5"},
+    {:continuum, "~> 0.9.6"},
     {:postgrex, "~> 0.22.4"}
   ]
 end
@@ -237,12 +237,17 @@ Point Continuum at your repo:
 config :continuum, repo: MyApp.Repo, journal: Continuum.Runtime.Journal.Postgres
 ```
 
-Generate and run the migration:
+Generate the initial migration and check the installation. The installer
+prints the settings for your adapter and leaves existing migrations in place.
 
 ```bash
-mix continuum.gen.migration --repo MyApp.Repo
+mix continuum.install --repo MyApp.Repo
 mix ecto.migrate
+mix continuum.doctor --repo MyApp.Repo
 ```
+
+From this checkout, try `mix deps.get` and `mix run examples/sqlite_quickstart.exs`
+to complete a durable review using a local file. No database server is needed.
 
 **Running on one node?** Add `{:ecto_sqlite3, "~> 0.25"}`, point Continuum at
 an `Ecto.Adapters.SQLite3` repo with
@@ -324,7 +329,7 @@ end
   100 historical slots and queues missing occurrences with `execute: true`.
   Retrying preserves existing run IDs and the next scheduled occurrence.
 
-Both features work on PostgreSQL and SQLite. No migration is needed from v0.9.x. [Scheduling examples](https://github.com/Yyeger/Continuum/blob/v0.9.5/guides/schedules.md)
+Both features work on PostgreSQL and SQLite. No migration is needed from v0.9.x. [Scheduling examples](https://github.com/Yyeger/Continuum/blob/v0.9.6/guides/schedules.md)
 
 ### Operations & observability
 
@@ -442,7 +447,7 @@ Upgrading? See the [migration guides](https://github.com/Yyeger/Continuum/tree/m
 
 ## Status
 
-Continuum is **v0.9.5 (pre-1.0)**. The durable engine, determinism enforcement,
+Continuum is **v0.9.6 (pre-1.0)**. The durable engine, determinism enforcement,
 workflow composition, observability, and clustering surface are implemented and
 covered by tests, including crash-resume, lease-fencing races, and
 property-based replay. APIs may still change before 1.0 — pin to a specific

@@ -68,6 +68,39 @@ check both decisions, a subscription and namespace isolation. It is safe to
 repeat against the same database. Override `PGPORT`, `PGDATABASE`, `PGUSER`
 and `PGPASSWORD` to use another local PostgreSQL instance.
 
+## Scheduled payment and crash recovery
+
+After migrating the local example database, stop any other instance of the
+example app so the script owns the workflow process. Run the demo from
+`examples/continuum_example_orders` with PostgreSQL running.
+
+```bash
+PHX_SERVER=false mix run scripts/recovery_demo.exs
+```
+
+The script uses mock payments and generates a new order ID on every run.
+It checks each step and exits with an error if the behavior changes.
+
+1. `Continuum.schedule_at/4` schedules a [retail order](lib/continuum_example_orders/scheduled_order.ex)
+   one second ahead. The regular schedule runner starts it.
+2. [RetryingPayment](lib/continuum_example_orders/activities/retrying_payment.ex)
+   raises on attempt one to simulate an outage. The worker retries and records
+   a progress heartbeat and a successful capture on attempt two.
+3. During fraud review the script kills only that order's engine with
+   `Continuum.Test.crash!/2`. It expires the abandoned lease using a test
+   helper to skip the normal wait. The dispatcher takes a new lease on the
+   same run. Its journal still contains one payment capture.
+4. A rejection signal triggers the refund compensation. The script checks
+   the refund ID and confirms the journal contains one completed refund.
+
+Use the printed run ID in Observer under `retail` to inspect the result.
+In a real integration, pass a stable idempotency key to the payment provider
+so a retry after an interrupted request cannot duplicate a charge.
+
+## HTTP checkout
+
+With `mix phx.server` running, use these requests for interactive checkout.
+
 Start an order:
 
 ```bash
@@ -84,7 +117,7 @@ curl -s -X POST http://localhost:4000/runs/$RUN_ID/fraud-review \
   -d '{"decision":"approved"}'
 ```
 
-Rejecting the order runs the payment compensation exactly once:
+Reject the order to request a refund instead of shipping it.
 
 ```bash
 curl -s -X POST http://localhost:4000/runs/$RUN_ID/fraud-review \
@@ -143,9 +176,3 @@ Manual cluster smoke:
 3. Send the fraud-review signal from node B.
 4. Confirm the run wakes and completes, then repeat by stopping node A and
    verifying node B resumes after the lease TTL.
-
-The same flow is available as an IEx script:
-
-```bash
-mix run scripts/smoke_test.exs
-```

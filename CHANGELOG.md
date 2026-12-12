@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.9.6 — 2026-12-12 — Activity progress and setup
+
+- Set `heartbeat_timeout` on a context-aware activity to retry stalled attempts
+  before the overall timeout. Only a successful application heartbeat resets
+  the deadline. The default remains disabled. No migration is required.
+- Generate a fresh migration and print setup steps with `mix continuum.install`.
+  Check the selected repo, runtime configuration and pinned workflow versions
+  with `mix continuum.doctor`.
+- Run the SQLite quickstart without a service. The orders recovery demo
+  exercises a scheduled payment, a retry, an engine crash and a refund.
+
 ## v0.9.5 — 2026-12-12 — Observer for operators
 
 - Choose a host-authorized namespace, filter state counts and see the latest

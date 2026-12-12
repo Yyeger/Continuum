@@ -24,6 +24,12 @@ defmodule Continuum.Activity do
   module defaults fail compilation; invalid call-site overrides or
   idempotency keys fail the workflow before durable work is scheduled.
 
+  Set `context: true, heartbeat_timeout: {:seconds, 10}` to require progress
+  during each durable attempt. Call `Continuum.Activity.Context.heartbeat/2`
+  after each chunk. A missed heartbeat ends the attempt with
+  `:heartbeat_timeout` and uses the ordinary retry policy. This option is
+  disabled by default.
+
   Implementing the optional `c:idempotency_key/1` callback stores the key in
   the durable task payload. Once an activity result has been committed,
   another task for the same activity module and key reuses that committed
@@ -59,7 +65,13 @@ defmodule Continuum.Activity do
       raise ArgumentError, "Continuum.Activity :context must be a boolean"
     end
 
-    policy = Continuum.Activity.Policy.normalize!(retry: retry, timeout: timeout)
+    policy =
+      Continuum.Activity.Policy.normalize!(
+        retry: retry,
+        timeout: timeout,
+        context: context?,
+        heartbeat_timeout: Keyword.get(opts, :heartbeat_timeout)
+      )
 
     quote do
       @behaviour Continuum.Activity

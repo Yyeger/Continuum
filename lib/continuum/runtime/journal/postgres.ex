@@ -1261,6 +1261,7 @@ defmodule Continuum.Runtime.Journal.Postgres do
             parent_task_id: task.id,
             retry: Continuum.Activity.Policy.retry_options(policy),
             timeout_ms: policy.timeout_ms,
+            heartbeat_timeout_ms: Map.get(policy, :heartbeat_timeout_ms),
             idempotency_key: policy.idempotency_key
           })
 

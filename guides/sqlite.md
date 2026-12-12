@@ -12,6 +12,22 @@ one node runs Continuum. Choose SQLite when a single BEAM owns the database
 file: embedded and edge deployments, small services, desktop applications, or
 development environments without a database server.
 
+## Try a review in a local file
+
+In the Continuum repository, run the following commands with Elixir 1.19
+or 1.20. No PostgreSQL service, Docker or separate SQLite installation is
+required.
+
+```sh
+mix deps.get
+mix run examples/sqlite_quickstart.exs
+```
+
+The [script](https://github.com/Yyeger/Continuum/blob/main/examples/sqlite_quickstart.exs)
+creates a SQLite repo, applies the generated schema, starts a named runtime,
+signals a review and waits for the approved result. Run it again to add
+another review to `tmp/quickstart.sqlite3`.
+
 ## Install
 
 Add the adapter next to Continuum:
@@ -19,7 +35,7 @@ Add the adapter next to Continuum:
 ```elixir
 def deps do
   [
-    {:continuum, "~> 0.9.5"},
+    {:continuum, "~> 0.9.6"},
     {:ecto_sqlite3, "~> 0.25"}
   ]
 end
