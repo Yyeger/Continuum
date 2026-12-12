@@ -119,13 +119,16 @@ defmodule Continuum.Runtime.Journal.Postgres do
 
         {:existing, existing_id} ->
           {:ok, %{run_id: existing_id, status: :existing}}
+
+        {:error, _} = error ->
+          error
       end
     end)
   end
 
   # Inserting first serializes with deletion of an old row with this ID.
-  # After a concurrent archive commits, a fresh read still sees the surviving
-  # root handle or predecessor link. Roll the entire start back on conflict.
+  # A fresh statement sees the references left by pruning or archival. Only
+  # the exact ingress reservation just made by this transaction is ours.
   defp insert_incarnation(changeset) do
     with {:ok, run} <- repo().insert(changeset) do
       references =
@@ -136,8 +139,31 @@ defmodule Continuum.Runtime.Journal.Postgres do
               r.parent_run_id == ^run.id
         )
 
-      if repo().exists?(references), do: {:error, :already_exists}, else: {:ok, run}
+      keys = conflicting_ingress_keys([run.id])
+      results = from(a in ActivityResult, where: a.run_id == ^run.id)
+
+      reserved =
+        from(r in Run,
+          where: r.id == ^run.id,
+          where:
+            exists(subquery(references)) or exists(subquery(keys)) or exists(subquery(results))
+        )
+
+      if repo().exists?(reserved), do: {:error, :already_exists}, else: {:ok, run}
     end
+  end
+
+  @doc false
+  def conflicting_ingress_keys(run_ids) do
+    from(k in RunIngressKey,
+      join: r in Run,
+      on: r.id == k.run_id,
+      where: k.run_id in ^run_ids,
+      where:
+        is_nil(r.idempotency_key) or k.idempotency_key != r.idempotency_key or
+          k.namespace != r.namespace or k.workflow != r.workflow,
+      select: k.run_id
+    )
   end
 
   defp insert_run(changeset, run_id, workflow, namespace, idempotency_key) do
@@ -242,6 +268,7 @@ defmodule Continuum.Runtime.Journal.Postgres do
     case reserve_ingress_key(namespace, workflow, key, run_id) do
       :ok -> :ok
       {:existing, existing_id} -> repo().rollback({:already_started, existing_id})
+      {:error, reason} -> repo().rollback(reason)
     end
   end
 
@@ -267,17 +294,25 @@ defmodule Continuum.Runtime.Journal.Postgres do
         :ok
 
       {0, _rows} ->
-        existing_id =
-          repo().one!(
+        reservation =
+          repo().one(
             from(k in RunIngressKey,
+              left_join: r in Run,
+              on: r.id == k.run_id,
               where:
                 k.namespace == ^namespace and k.workflow == ^workflow and
                   k.idempotency_key == ^idempotency_key,
-              select: k.run_id
+              select: {k.run_id, {r.id, r.namespace, r.workflow, r.idempotency_key}}
             )
           )
 
-        {:existing, existing_id}
+        # A previous release might already have allowed reuse, or an explicit
+        # prune might have deleted the reservation after ON CONFLICT.
+        case reservation do
+          {id, {nil, _, _, _}} -> {:existing, id}
+          {id, {_, ^namespace, ^workflow, ^idempotency_key}} -> {:existing, id}
+          _ -> {:error, :idempotency_conflict}
+        end
     end
   end
 
@@ -290,7 +325,7 @@ defmodule Continuum.Runtime.Journal.Postgres do
        when is_binary(idempotency_key) do
     if ingress_key_conflict?(changeset) do
       existing_id =
-        repo().one!(
+        repo().one(
           from(r in Run,
             where:
               r.namespace == ^namespace and r.workflow == ^workflow and
@@ -299,7 +334,9 @@ defmodule Continuum.Runtime.Journal.Postgres do
           )
         )
 
-      {:error, {:already_started, existing_id}}
+      if existing_id,
+        do: {:error, {:already_started, existing_id}},
+        else: {:error, :idempotency_conflict}
     else
       {:error, changeset}
     end
@@ -467,9 +504,30 @@ defmodule Continuum.Runtime.Journal.Postgres do
     end)
   end
 
+  @doc false
+  def snapshot_source(%Instance{} = instance, run_id) do
+    Continuum.Runtime.Journal.SnapshotStore.source(instance.repo, run_id)
+  end
+
   @impl true
   def take_snapshot!(%Instance{} = instance, %Continuum.Snapshot{} = snapshot) do
-    with_repo(instance, fn -> take_snapshot_with_repo!(snapshot) end)
+    case take_snapshot!(instance, snapshot, nil) do
+      :ok -> :ok
+      {:error, :stale_snapshot} -> :ok
+      {:error, reason} -> raise JournalError, op: :take_snapshot!, reason: reason
+    end
+  end
+
+  @doc false
+  def take_snapshot!(%Instance{} = instance, %Continuum.Snapshot{} = snapshot, source) do
+    with_repo(instance, fn ->
+      Continuum.Runtime.Journal.SnapshotStore.persist(
+        repo(),
+        snapshot,
+        source,
+        &take_snapshot_with_repo!/1
+      )
+    end)
   end
 
   defp take_snapshot_with_repo!(%Continuum.Snapshot{} = snapshot) do
@@ -2148,7 +2206,13 @@ defmodule Continuum.Runtime.Journal.Postgres do
   defp activity_module_key(module) when is_binary(module), do: module
 
   defp lock_and_validate_active_run!(run_id, lease_token, namespace \\ nil) do
-    run = repo().one(for_update(from(r in Run, where: r.id == ^run_id)))
+    query =
+      from(r in Run,
+        where: r.id == ^run_id,
+        select: struct(r, [:namespace, :state, :lease_owner, :lease_token])
+      )
+
+    run = repo().one(for_update(query))
 
     case run do
       nil when not is_nil(namespace) ->
@@ -2734,16 +2798,32 @@ defmodule Continuum.Runtime.Journal.Postgres do
 
   @impl true
   def get_run(%Instance{} = instance, run_id, namespace \\ nil) do
-    query = from(r in Run, where: r.id == ^run_id)
-    query = if namespace, do: where(query, [r], r.namespace == ^namespace), else: query
-    with_repo(instance, fn -> get_run_with_repo(query) end)
+    with_repo(instance, fn ->
+      case repo().one(run_query(run_id, namespace)) do
+        nil -> nil
+        run -> decode_run(run)
+      end
+    end)
   end
 
-  defp get_run_with_repo(query) do
-    case repo().one(query) do
-      nil -> nil
-      run -> decode_run(run)
-    end
+  @doc false
+  def get_run_metadata(%Instance{} = instance, run_id, namespace) do
+    query =
+      from(r in run_query(run_id, namespace),
+        select: map(r, [:namespace, :state, :workflow, :version_hash])
+      )
+
+    with_repo(instance, fn ->
+      case repo().one(query) do
+        nil -> nil
+        row -> %{row | state: DurableTerm.atom_from_binary!(row.state, :run_state)}
+      end
+    end)
+  end
+
+  defp run_query(run_id, namespace) do
+    query = from(r in Run, where: r.id == ^run_id)
+    if namespace, do: where(query, [r], r.namespace == ^namespace), else: query
   end
 
   defp decode_snapshot(%Snapshot{payload: payload}) do

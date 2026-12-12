@@ -30,16 +30,20 @@ defmodule Continuum.Runtime.ScheduleClaim do
     :ok
   end
 
-  def mark_started(repo, claim) do
+  def mark_started(repo, claim, mode \\ :normal) do
     query =
       from(s in owned(claim),
         where: s.namespace == ^claim.namespace and s.workflow == ^claim.workflow,
         where: s.version_hash == ^claim.version_hash
       )
 
+    attempt = if mode == :handoff, do: max(1, claim.attempt - 1), else: claim.attempt
+
     match?(
       {1, _},
-      repo.update_all(query, set: [state: "started", started_at: SQL.utc_now(), last_error: nil])
+      repo.update_all(query,
+        set: [state: "started", started_at: SQL.utc_now(), last_error: nil, attempt: attempt]
+      )
     )
   end
 

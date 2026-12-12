@@ -609,6 +609,7 @@ defmodule Continuum.Runtime.LeaseHeartbeaterTest do
         recovery: false,
         dispatcher: [enabled?: false],
         activity_dispatcher: false,
+        schedule_runner: false,
         snapshotter: false,
         timer_wheel: false,
         signal_router: false,

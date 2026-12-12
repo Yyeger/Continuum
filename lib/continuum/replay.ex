@@ -101,6 +101,11 @@ defmodule Continuum.Replay do
   happens to be loaded — replaying the wrong version reports drift that is an
   artifact of the deploy, not of the run.
 
+  Scoped PostgreSQL replay reads the run, snapshot and events from one
+  database snapshot. When called inside an existing transaction, use
+  repeatable read or serializable isolation. At a weaker isolation level
+  the call returns `{:error, :insufficient_transaction_isolation}`.
+
   Options:
 
     * `:instance` / `:repo` — where to read from.

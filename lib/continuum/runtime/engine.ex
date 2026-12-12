@@ -58,6 +58,8 @@ defmodule Continuum.Runtime.Engine do
   defp start_child(workflow_module, input, run_id, opts) do
     instance = Instance.lookup(Keyword.get(opts, :instance, Continuum))
     opts = Keyword.put(opts, :instance, instance)
+    journal = Keyword.get(opts, :journal, Instance.journal(instance))
+    run_id = registry_run_id(instance, journal, run_id)
 
     with {:ok, reservation} <- reserve_claim(instance, opts) do
       opts = Keyword.put(opts, :claim_reservation, reservation)
@@ -78,6 +80,17 @@ defmodule Continuum.Runtime.Engine do
       end
     end
   end
+
+  # Signals and remote wakes use the spelling returned by the database.
+  # Register the engine under that same ID even on the first start.
+  defp registry_run_id(instance, journal, id) when is_durable_journal(journal) do
+    case Continuum.Runtime.SQL.cast_run_id(instance.repo, id) do
+      {:ok, canonical} -> canonical
+      :error -> id
+    end
+  end
+
+  defp registry_run_id(_instance, _journal, id), do: id
 
   @doc false
   def start_link({workflow_module, input, run_id, opts}) do
@@ -132,9 +145,8 @@ defmodule Continuum.Runtime.Engine do
   end
 
   # The engine may be healthy on another node, holding a live lease the
-  # durable path cannot (and must not) steal. Forward through the same :pg
-  # group wake/2 uses — as a call, so the caller gets a real result — before
-  # falling back to the durable lease-acquire path.
+  # durable path cannot steal. Forward to an engine that understands the
+  # request before falling back to the durable lease-acquire path.
   defp cancel_without_local_engine(instance, run_id, opts) do
     case cancel_remote(instance, run_id, cancel_message(opts)) do
       {:ok, result} ->
@@ -191,7 +203,7 @@ defmodule Continuum.Runtime.Engine do
   end
 
   defp classify_uncancelled_run(instance, run_id, namespace) do
-    case Continuum.Runtime.Journal.Postgres.get_run(instance, run_id, namespace) do
+    case Continuum.Runtime.Journal.Postgres.get_run_metadata(instance, run_id, namespace) do
       nil -> {:error, :not_found}
       %{state: state} when state in [:running, :suspended] -> {:error, :owned_elsewhere}
       %{state: state} -> {:error, {:run_not_active, state}}
@@ -199,8 +211,17 @@ defmodule Continuum.Runtime.Engine do
   end
 
   defp cancel_remote(instance, run_id, message) do
-    instance
-    |> pg_members(run_id)
+    # During rolling upgrades an older engine only accepts :cancel. Sending
+    # the tuple would crash it, and dropping the namespace would weaken the
+    # guard. Legacy owners pick up the scoped request on their heartbeat.
+    group =
+      case message do
+        :cancel -> pg_group(instance, run_id)
+        {:cancel, _} -> guarded_cancel_group(instance, run_id)
+      end
+
+    group
+    |> pg_members()
     |> Enum.find_value(:no_remote_engine, fn pid ->
       try do
         {:ok, GenServer.call(pid, message, 5_000)}
@@ -418,7 +439,7 @@ defmodule Continuum.Runtime.Engine do
   defp via(instance, run_id), do: {:via, Registry, {instance.registry, run_id}}
 
   defp wake_remote(instance, run_id) do
-    case pg_members(instance, run_id) do
+    case pg_members(pg_group(instance, run_id)) do
       [] ->
         {:error, :not_found}
 
@@ -441,8 +462,8 @@ defmodule Continuum.Runtime.Engine do
     end
   end
 
-  defp pg_members(instance, run_id) do
-    :pg.get_members(:continuum, pg_group(instance, run_id))
+  defp pg_members(group) do
+    :pg.get_members(:continuum, group)
   rescue
     _ -> []
   catch
@@ -450,6 +471,7 @@ defmodule Continuum.Runtime.Engine do
   end
 
   defp pg_group(instance, run_id), do: {instance.name, run_id}
+  defp guarded_cancel_group(instance, run_id), do: {instance.name, run_id, :guarded_cancel}
 
   # ---------------------------------------------------------------------------
   # GenServer callbacks
@@ -1097,6 +1119,7 @@ defmodule Continuum.Runtime.Engine do
 
   defp join_pg(instance, run_id) do
     :pg.join(:continuum, pg_group(instance, run_id), self())
+    :pg.join(:continuum, guarded_cancel_group(instance, run_id), self())
   rescue
     _ -> :ok
   catch
@@ -1104,6 +1127,7 @@ defmodule Continuum.Runtime.Engine do
   end
 
   defp leave_pg(instance, run_id) do
+    :pg.leave(:continuum, guarded_cancel_group(instance, run_id), self())
     :pg.leave(:continuum, pg_group(instance, run_id), self())
   rescue
     _ -> :ok

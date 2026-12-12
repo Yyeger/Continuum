@@ -159,8 +159,12 @@ defmodule Continuum.ObserverDashboardTest do
     wait_for(id, "signal_awaited")
     assert_eventually(fn -> Repo.get!(Run, id).state == "suspended" end)
 
+    # An atom defined only by the retired deployment cannot be decoded here.
+    name = "retired_input_" <> Ecto.UUID.generate()
+    input = <<131, 119, byte_size(name), name::binary>>
+
     Repo.update_all(from(r in Run, where: r.id == ^id),
-      set: [version_hash: "unavailable-version"]
+      set: [version_hash: "unavailable-version", input: input]
     )
 
     assert {:error, :unknown_version} =
@@ -177,6 +181,9 @@ defmodule Continuum.ObserverDashboardTest do
     view |> element("#co-replay-run") |> render_click()
     assert render_async(view) =~ "unknown_version"
     assert has_element?(view, "#co-replay-error", "unavailable-version")
+    view |> element("#co-cancel-run") |> render_click()
+    assert Repo.get!(Run, id).state == "cancelled"
+    assert render(view) =~ "cancelled"
   end
 
   test "failed activities stay visible without their workflow version and attempts stay scoped" do

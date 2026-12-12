@@ -147,7 +147,7 @@ defmodule Continuum.Runtime.Snapshotter do
 
   defp threshold_for_new_run(instance, run_id, config) do
     if Continuum.VersionRegistry.any_snapshot_threshold?(instance) do
-      case config.journal.get_run(instance, run_id) do
+      case snapshot_source(config.journal, instance, run_id) do
         %{workflow: workflow, version_hash: version_hash} ->
           Continuum.VersionRegistry.snapshot_threshold(instance, workflow, version_hash) ||
             config.threshold
@@ -160,8 +160,16 @@ defmodule Continuum.Runtime.Snapshotter do
     end
   end
 
+  defp snapshot_source(journal, instance, run_id) do
+    if Code.ensure_loaded?(journal) and function_exported?(journal, :snapshot_source, 2) do
+      journal.snapshot_source(instance, run_id)
+    else
+      journal.get_run(instance, run_id)
+    end
+  end
+
   defp take_snapshot(instance, run_id, lease_token, config) do
-    run = config.journal.get_run(instance, run_id)
+    run = snapshot_source(config.journal, instance, run_id)
     threshold = threshold_for_run(run, config)
 
     with %{version_hash: version_hash} <- run,
@@ -179,7 +187,7 @@ defmodule Continuum.Runtime.Snapshotter do
            ),
          true <- length(events) >= threshold,
          {:ok, snapshot} <- Snapshot.compact(run_id, version_hash, events, base: base_snapshot),
-         :ok <- persist_snapshot(config.journal, instance, snapshot, config) do
+         :ok <- persist_snapshot(config.journal, instance, snapshot, run, config) do
       Telemetry.execute(
         [:continuum, :snapshot, :taken],
         %{
@@ -227,9 +235,8 @@ defmodule Continuum.Runtime.Snapshotter do
 
       :ok
   catch
-    # Snapshots are best-effort: a pool/connection exit must not take the
-    # Snapshotter down with it (events are never pruned, so a skipped
-    # snapshot only defers compaction).
+    # Snapshots are best-effort. A pool/connection exit must not take the
+    # Snapshotter down with it.
     :exit, reason ->
       Logger.warning("Continuum snapshot skipped for #{run_id}: #{inspect(reason)}")
 
@@ -256,22 +263,25 @@ defmodule Continuum.Runtime.Snapshotter do
   end
 
   defp discard_incompatible_base(journal, instance, run_id, _version_hash, _base, _events) do
-    # The preceding load_with_snapshot call already validated the run lease.
-    # Re-reading full history after a version mismatch is intentionally only a
-    # best-effort snapshot attempt; a stale snapshotter can at worst waste work
-    # or write a snapshot that replay later discards by version_hash.
+    # Re-read full history on a mismatch. The durable journal revalidates
+    # the candidate against the source before storing it.
     {nil, journal.load(instance, run_id)}
   end
 
   defp events_for_full_history(_journal, _instance, _run_id, events), do: events
 
-  defp persist_snapshot(journal, instance, snapshot, config) do
+  defp persist_snapshot(journal, instance, snapshot, source, config) do
     size = Snapshot.encoded_size(snapshot)
 
-    if size <= config.max_size_bytes do
-      journal.take_snapshot!(instance, snapshot)
-    else
-      {:error, {:snapshot_too_large, size, config.max_size_bytes}}
+    cond do
+      size > config.max_size_bytes ->
+        {:error, {:snapshot_too_large, size, config.max_size_bytes}}
+
+      function_exported?(journal, :snapshot_source, 2) ->
+        journal.take_snapshot!(instance, snapshot, source)
+
+      true ->
+        journal.take_snapshot!(instance, snapshot)
     end
   end
 

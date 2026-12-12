@@ -12,7 +12,7 @@ defmodule Continuum.RecurringSchedules do
   alias Continuum.{DurableTerm, Page, Runtime.Instance, Runtime.SQL}
   alias Continuum.RecurringSchedules.Cron
   alias Continuum.Runtime.NamespacePrecondition
-  alias Continuum.Schema.{RecurringSchedule, Run, Schedule}
+  alias Continuum.Schema.{RecurringSchedule, Run, RunIngressKey, Schedule}
 
   @doc """
   Creates an interval definition and returns its ID.
@@ -234,18 +234,33 @@ defmodule Continuum.RecurringSchedules do
 
   @doc false
   def outstanding?(repo, id) do
+    # A failed or cancelled occurrence never owned an unrelated run with
+    # the same UUID. For started work the scoped ingress key identifies the
+    # original start, even after archival removes the root of a live chain.
+    active_chain =
+      from(r in Run,
+        join: k in RunIngressKey,
+        on:
+          k.run_id == r.correlation_id and k.namespace == r.namespace and k.workflow == r.workflow,
+        left_join: root in Run,
+        on: root.id == r.correlation_id,
+        where: r.correlation_id == parent_as(:occurrence).run_id,
+        where: r.namespace == parent_as(:occurrence).namespace,
+        where: r.workflow == parent_as(:occurrence).workflow,
+        where: r.state in ["running", "suspended"],
+        where:
+          k.idempotency_key ==
+            fragment("'schedule:' || CAST(? AS TEXT)", parent_as(:occurrence).id),
+        where: is_nil(root.id) or root.idempotency_key == k.idempotency_key
+      )
+
     repo.exists?(
       from(s in Schedule,
         as: :occurrence,
         where: s.recurring_schedule_id == ^id,
         where:
           s.state in ["scheduled", "starting"] or
-            exists(
-              from(r in Run,
-                where: r.correlation_id == parent_as(:occurrence).run_id,
-                where: r.state in ["running", "suspended"]
-              )
-            )
+            (s.state == "started" and exists(subquery(active_chain)))
       )
     )
   end

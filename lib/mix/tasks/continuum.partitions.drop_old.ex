@@ -9,8 +9,9 @@ defmodule Mix.Tasks.Continuum.Partitions.DropOld do
   The task is a dry run by default. Pass `--execute` to drop eligible
   partitions. `--older-than Nd` defaults to 180 days. A partition is eligible
   only when its upper bound is before that cutoff and the current UTC month,
-  and it contains no events for runs whose `retention_until` is NULL or still
-  in the future.
+  and every surviving run with events there is terminal with an expired
+  retention deadline. Execution locks the event table and rechecks each
+  eligible partition before dropping it.
   """
   use Mix.Task
 
@@ -42,20 +43,14 @@ defmodule Mix.Tasks.Continuum.Partitions.DropOld do
       now |> Continuum.Runtime.SQL.add_utc(-older_than_days, :day) |> DateTime.to_date()
 
     expired =
-      repo
-      |> partitions()
-      |> Enum.filter(
-        &(old_managed_partition?(&1, current_month, cutoff_date) and fully_expired?(repo, &1))
-      )
-
-    Enum.each(expired, fn partition ->
-      if dry_run? do
-        Mix.shell().info("Would drop #{partition}")
-      else
-        repo.query!("DROP TABLE #{quote_ident(partition)}")
-        Mix.shell().info("Dropped #{partition}")
+      for {oid, name} <- partitions(repo),
+          old_managed_partition?(name, current_month, cutoff_date),
+          fully_expired?(repo, name),
+          dry_run? or drop_if_expired(repo, oid, name) do
+        prefix = if dry_run?, do: "Would drop ", else: "Dropped "
+        Mix.shell().info(prefix <> name)
+        name
       end
-    end)
 
     :telemetry.execute([:continuum, :partition, :dropped], %{count: length(expired)}, %{
       dry_run?: dry_run?,
@@ -64,18 +59,51 @@ defmodule Mix.Tasks.Continuum.Partitions.DropOld do
     })
   end
 
+  # DROP requires an exclusive parent lock anyway. Take it first so a retry
+  # that already read the journal commits before our final eligibility read.
+  # A later retry cannot validate its tail until this transaction ends.
+  # ONLY avoids recursively locking all of the other partitions.
+  defp drop_if_expired(repo, oid, name) do
+    {:ok, dropped?} =
+      repo.transaction(fn ->
+        repo.query!("LOCK TABLE ONLY continuum_events IN ACCESS EXCLUSIVE MODE")
+
+        if repo.query!("SHOW transaction_isolation").rows != [["read committed"]] do
+          Mix.raise(
+            "partition cleanup requires READ COMMITTED isolation for the final eligibility check"
+          )
+        end
+
+        {oid, name} in partitions(repo) and drop_locked_partition(repo, name)
+      end)
+
+    dropped?
+  end
+
+  defp drop_locked_partition(repo, name) do
+    repo.query!("LOCK TABLE ONLY #{quote_ident(name)} IN ACCESS EXCLUSIVE MODE")
+
+    if fully_expired?(repo, name) do
+      repo.query!("DROP TABLE #{quote_ident(name)}")
+      true
+    else
+      false
+    end
+  end
+
   defp partitions(repo) do
     %{rows: rows} =
       repo.query!("""
-      SELECT c.relname
+      SELECT c.oid, c.relname
       FROM pg_inherits i
       JOIN pg_class c ON c.oid = i.inhrelid
-      JOIN pg_class p ON p.oid = i.inhparent
-      WHERE p.relname = 'continuum_events'
+      WHERE i.inhparent = 'continuum_events'::regclass
+        AND c.relispartition AND c.relkind = 'r'
+        AND pg_table_is_visible(c.oid)
       ORDER BY c.relname
       """)
 
-    Enum.map(rows, fn [name] -> name end)
+    Enum.map(rows, fn [oid, name] -> {oid, name} end)
   end
 
   defp old_managed_partition?("continuum_events_y" <> rest, current_month, cutoff_date) do
@@ -100,7 +128,8 @@ defmodule Mix.Tasks.Continuum.Partitions.DropOld do
       SELECT 1
       FROM ONLY #{quote_ident(partition)} e
       JOIN continuum_runs r ON r.id = e.run_id
-      WHERE r.retention_until IS NULL OR r.retention_until >= now()
+      WHERE r.state NOT IN ('completed', 'failed', 'cancelled')
+         OR r.retention_until IS NULL OR r.retention_until >= now()
     )
     """
 

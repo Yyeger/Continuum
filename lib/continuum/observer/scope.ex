@@ -2,7 +2,7 @@ defmodule Continuum.Observer.Scope do
   @moduledoc false
 
   import Ecto.Query
-  alias Continuum.Runtime.Instance
+  alias Continuum.Runtime.{Instance, SQL}
   alias Continuum.Schema.{RecurringSchedule, Run, Schedule}
 
   # Both sources come from the host. A browser can select where to work but
@@ -53,7 +53,9 @@ defmodule Continuum.Observer.Scope do
   end
 
   def run_namespace(scope, id) do
-    case Ecto.UUID.cast(id) do
+    repo = Instance.lookup(scope.instance).repo
+
+    case SQL.cast_run_id(repo, id) do
       {:ok, id} ->
         query = from(r in Run, where: r.id == ^id, select: r.namespace)
 
@@ -62,7 +64,7 @@ defmodule Continuum.Observer.Scope do
             do: query,
             else: where(query, [r], r.namespace in ^scope.allowed)
 
-        Instance.lookup(scope.instance).repo.one(query)
+        repo.one(query)
 
       :error ->
         nil

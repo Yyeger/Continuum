@@ -5,14 +5,21 @@ defmodule Continuum.ScheduleDispatchTest do
 
   import Ecto.Query
 
+  alias Continuum.{Pruner, RecurringSchedules, Schedules, Test}
   alias Continuum.Runtime.{Instance, ScheduleRunner}
-  alias Continuum.Schedules
-  alias Continuum.Schema.{Run, RunIngressKey, Schedule}
+  alias Continuum.Schema.{Event, Run, RunIngressKey, Schedule}
   alias Continuum.Test.{Repo, SQLiteCase, SQLiteRepo}
 
   defmodule Flow do
     use Continuum.Workflow
     def run(input), do: input
+  end
+
+  defmodule ContinuingFlow do
+    use Continuum.Workflow
+    def run(:done), do: :done
+    def run(:first), do: continue_as_new(:wait)
+    def run(:wait), do: await(signal(:done))
   end
 
   setup %{repo: repo} do
@@ -88,9 +95,11 @@ defmodule Continuum.ScheduleDispatchTest do
     repo.update_all(query, set: [attempt: 11, last_error: "prior failure"])
     original = repo.get!(Schedule, id)
     delayed = stall_claim(id, 12, opts)
-    assert {:ok, _} = Continuum.drain(opts)
+    drain = begin_drain(opts)
     resume_claim(delayed, id)
 
+    assert {:ok, %{abandoned_claim_count: 0}} = Task.await(drain)
+    assert Continuum.drained?(opts)
     assert repo.get!(Schedule, id) == original
     refute_received {:schedule, ^id, _, 12}
     peer = start_runtime(__MODULE__.Peer, repo)
@@ -110,11 +119,184 @@ defmodule Continuum.ScheduleDispatchTest do
     repo.update_all(query, set: [claimed_at: DateTime.add(due, -60, :second)])
     peer = start_runtime(__MODULE__.Peer, repo)
     current = stall_claim(id, 2, peer)
-    assert {:ok, _} = Continuum.drain(opts)
+    drain = begin_drain(opts)
     resume_claim(delayed, id)
+    assert {:ok, %{abandoned_claim_count: 0}} = Task.await(drain)
     assert {:ok, %{state: :starting, attempt: 2, run_id: run_id}} = Schedules.get(id, opts)
     resume_claim(current, id)
     assert {:ok, %{result: :work}} = Continuum.await(run_id, 5_000, peer)
+  end
+
+  test "drain waits until every unstarted occurrence in a batch has been returned", %{
+    repo: repo,
+    opts: opts,
+    due: due
+  } do
+    ids =
+      for i <- 1..3 do
+        {:ok, id} = Continuum.schedule_at(Flow, i, due, opts)
+        id
+      end
+
+    # A draining node must hand off the remaining batch before decoding it,
+    # even if the local node cannot decode the input on the final attempt.
+    query = from(s in Schedule, where: s.id in ^ids, order_by: s.id)
+    repo.update_all(exclude(query, :order_by), set: [attempt: 11, input: <<"broken">>])
+    original = repo.all(query)
+    owner = self()
+    handler = make_ref()
+
+    :telemetry.attach(
+      handler,
+      [:continuum, :schedule, :claimed],
+      fn _, _, _, _ ->
+        :telemetry.detach(handler)
+        send(owner, :batch_claimed)
+
+        receive do
+          :resume -> :ok
+        after
+          10_000 -> :ok
+        end
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+    runner = Task.async(fn -> ScheduleRunner.dispatch_once(opts) end)
+    assert_receive :batch_claimed, 5_000
+    assert Enum.all?(repo.all(query), &(&1.state == "starting"))
+    drain = begin_drain(opts)
+    send(runner.pid, :resume)
+    assert {:ok, %{abandoned_claim_count: 0}} = Task.await(drain)
+    assert repo.all(query) == original
+    assert {:ok, 3} = Task.await(runner)
+  end
+
+  test "a stalled schedule batch past the deadline makes drain degraded", %{
+    repo: repo,
+    opts: opts,
+    due: due
+  } do
+    {:ok, id} = Continuum.schedule_at(Flow, :work, due, opts)
+    original = repo.get!(Schedule, id)
+    delayed = stall_claim(id, 1, opts)
+    assert {:ok, %{abandoned_claim_count: 1}} = Continuum.drain([timeout: 30] ++ opts)
+    assert %{state: :degraded, drained?: false} = Continuum.readiness(opts)
+    resume_claim(delayed, id)
+    assert repo.get!(Schedule, id) == original
+  end
+
+  test "a runner lost during handoff reports an abandoned batch without leaking a reservation", %{
+    opts: opts,
+    due: due
+  } do
+    {:ok, id} = Continuum.schedule_at(Flow, :work, due, opts)
+    delayed = stall_claim(id, 1, opts)
+    drain = begin_drain(opts)
+    Task.shutdown(delayed, :brutal_kill)
+    assert {:ok, %{abandoned_claim_count: 1}} = Task.await(drain, 1_000)
+    assert %{state: :degraded, pending_claim_count: 0} = Continuum.readiness(opts)
+  end
+
+  defp begin_drain(opts) do
+    assert %{pending_claim_count: 1} = Continuum.readiness(opts)
+    drain = Task.async(fn -> Continuum.drain(opts) end)
+
+    assert Enum.any?(1..100, fn _ ->
+             Process.sleep(5)
+             Continuum.readiness(opts).state == :draining
+           end)
+
+    assert is_nil(Task.yield(drain, 0))
+    drain
+  end
+
+  test "a run ID collision in another namespace cannot block subsequent occurrences", ctx do
+    %{repo: repo, opts: opts} = ctx
+    slot = first_occurrence(ctx, :done)
+    instance = opts[:instance]
+    journal = Instance.journal(instance)
+
+    :ok =
+      journal.start_run(instance, slot.run_id, ContinuingFlow, :wait,
+        namespace: "unrelated",
+        idempotency_key: "schedule:#{slot.id}"
+      )
+
+    assert {:ok, 1} = ScheduleRunner.dispatch_once(opts)
+    assert repo.get!(Schedule, slot.id).state == "failed"
+    assert_overlap(ctx, slot, :scheduled)
+  end
+
+  test "an unrelated continuation reusing a pruned occurrence ID does not count as overlap",
+       ctx do
+    %{repo: repo, opts: opts, due: due} = ctx
+    slot = first_occurrence(ctx, :done)
+    assert {:ok, 1} = ScheduleRunner.dispatch_once(opts)
+    :ok = Test.drive_until_state(slot.run_id, [:completed], opts)
+
+    repo.update_all(from(r in Run, where: r.id == ^slot.run_id), set: [retention_until: due])
+    assert {:ok, plan} = Pruner.plan(repo: repo, idempotency_policy: :delete)
+    assert {:ok, %{deleted_run_count: 1}} = Pruner.execute(plan, repo: repo)
+
+    instance = opts[:instance]
+    journal = Instance.journal(instance)
+
+    :ok =
+      journal.start_run(instance, slot.run_id, ContinuingFlow, :first,
+        namespace: slot.namespace,
+        idempotency_key: "unrelated"
+      )
+
+    :ok = Test.drive_until_state(slot.run_id, [:completed], opts)
+    assert repo.exists?(from(r in Run, where: r.continued_from_run_id == ^slot.run_id))
+    assert_overlap(ctx, slot, :scheduled)
+  end
+
+  test "an active scheduled continuation still counts after its root is archived", ctx do
+    %{repo: repo, opts: opts} = ctx
+    slot = first_occurrence(ctx, :first)
+    assert {:ok, 1} = ScheduleRunner.dispatch_once(opts)
+    :ok = Test.drive_until_state(slot.run_id, [:completed], opts)
+    assert RecurringSchedules.outstanding?(repo, slot.recurring_schedule_id)
+
+    # Archival removes the completed prefix and preserves the ingress key.
+    repo.delete_all(from(e in Event, where: e.run_id == ^slot.run_id))
+    repo.delete_all(from(r in Run, where: r.id == ^slot.run_id))
+    assert_overlap(ctx, slot, :skipped)
+  end
+
+  defp first_occurrence(%{opts: opts, repo: repo, due: due}, input) do
+    settings = [
+      starts_at: DateTime.add(due, -60),
+      namespace: "billing",
+      missed: :catch_up,
+      overlap: :skip
+    ]
+
+    {:ok, id} = Continuum.schedule_every(ContinuingFlow, input, 60_000, settings ++ opts)
+    assert {:ok, 1} = RecurringSchedules.materialize(opts[:instance], 1)
+    :ok = Schedules.pause_recurring(id, opts)
+    repo.one!(from(s in Schedule, where: s.recurring_schedule_id == ^id))
+  end
+
+  defp assert_overlap(%{opts: opts, repo: repo, due: due}, slot, status) do
+    id = slot.recurring_schedule_id
+    historical = DateTime.add(slot.occurrence_at, -60)
+
+    assert {:ok, %{entries: [%{status: ^status}]}} =
+             Schedules.backfill(id, historical, historical, opts)
+
+    :ok = Schedules.resume_recurring(id, opts)
+    assert {:ok, 1} = RecurringSchedules.materialize(opts[:instance], 1)
+
+    next =
+      repo.one!(
+        from(s in Schedule, where: s.recurring_schedule_id == ^id and s.occurrence_at == ^due)
+      )
+
+    assert next.state == Atom.to_string(status)
   end
 
   test "a crash after run insertion converges only on the matching occurrence", %{
@@ -146,6 +328,67 @@ defmodule Continuum.ScheduleDispatchTest do
     end
 
     assert repo.aggregate(Run, :count) == 2
+  end
+
+  test "draining a stale claim recovers a legacy committed start without reopening cancellation",
+       ctx do
+    {id, run_id} = legacy_start(ctx, "billing")
+    drain_reclaim(ctx, id)
+    assert ctx.repo.get!(Run, run_id).state == "running"
+    assert {:ok, %{state: :started, attempt: 11, last_error: nil}} = Schedules.get(id, ctx.opts)
+    assert {:error, :already_started} = Schedules.cancel(id, ctx.opts)
+  end
+
+  test "drain recovers a pruned start from its ingress key without decoding the input", ctx do
+    %{repo: repo, due: due} = ctx
+    {id, run_id} = legacy_start(ctx, "billing")
+
+    repo.update_all(from(r in Run, where: r.id == ^run_id),
+      set: [state: "completed", completed_at: due, retention_until: due]
+    )
+
+    assert {:ok, plan} = Pruner.plan(repo: repo)
+    assert {:ok, %{deleted_run_count: 1}} = Pruner.execute(plan, repo: repo)
+    repo.update_all(from(s in Schedule, where: s.id == ^id), set: [input: <<"broken">>])
+    drain_reclaim(ctx, id)
+
+    refute repo.get(Run, run_id)
+    assert %{state: "started", attempt: 11, last_error: nil} = repo.get!(Schedule, id)
+    assert {:error, :already_started} = Schedules.cancel(id, ctx.opts)
+  end
+
+  test "drain ignores an identical run ID and ingress key in another namespace", ctx do
+    {id, _run_id} = legacy_start(ctx, "unrelated")
+    drain_reclaim(ctx, id)
+    assert {:ok, %{state: :scheduled, attempt: 11}} = Schedules.get(id, ctx.opts)
+    assert :ok = Schedules.cancel(id, ctx.opts)
+  end
+
+  defp legacy_start(%{repo: repo, opts: opts, due: due}, namespace) do
+    {:ok, id} = Continuum.schedule_at(Flow, 7, due, [namespace: "billing"] ++ opts)
+    {:ok, %{run_id: run_id}} = Schedules.get(id, opts)
+
+    repo.update_all(from(s in Schedule, where: s.id == ^id),
+      set: [state: "starting", attempt: 11, claimed_at: DateTime.add(due, -60)]
+    )
+
+    instance = opts[:instance]
+    journal = Instance.journal(instance)
+
+    :ok =
+      journal.start_run(instance, run_id, Flow, 7,
+        namespace: namespace,
+        idempotency_key: "schedule:#{id}"
+      )
+
+    {id, run_id}
+  end
+
+  defp drain_reclaim(%{opts: opts}, id) do
+    runner = stall_claim(id, 12, opts)
+    drain = begin_drain(opts)
+    resume_claim(runner, id)
+    assert {:ok, %{abandoned_claim_count: 0}} = Task.await(drain)
   end
 
   test "an occurrence key reserved for a different run cannot satisfy a start", %{

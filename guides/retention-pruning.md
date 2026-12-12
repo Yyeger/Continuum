@@ -62,3 +62,36 @@ locks the planned runs and rechecks the full chain membership, retention and
 original completion cutoff before deleting anything. If a retry has created a
 new cycle, `Continuum.Pruner.execute/2` returns `{:error, :plan_changed}`.
 Generate a fresh plan to review the current chain.
+
+## Reusing an explicit run ID
+
+A retained ingress key or activity result reserves its original UUID.
+Starting unrelated work with that UUID returns `{:error, :already_exists}`
+even in a different namespace. A duplicate request using the original
+key can still return `{:ok, id, :existing}` after history expires.
+
+Older deployments could reuse a UUID while a key was still retained. If a
+key points at a run with a different namespace, workflow or key, duplicate
+starts, archival of the conflicting root and pruning with `:delete` report
+`:idempotency_conflict`. Verify ownership before removing any retained data.
+
+Fresh installations index activity results by run ID. On an existing
+installation, the following optional index speeds up the check at start
+time when many results have accumulated.
+
+```sql
+CREATE INDEX IF NOT EXISTS continuum_activity_results_run_id_index
+  ON continuum_activity_results (run_id);
+```
+
+For a busy PostgreSQL database, use `CREATE INDEX CONCURRENTLY IF NOT EXISTS`
+outside a transaction to allow writes during the build.
+
+## Dropping PostgreSQL event partitions
+
+`mix continuum.partitions.drop_old --execute` checks each candidate again
+under an exclusive lock on the event table and that monthly partition.
+This lets a concurrent retry finish before cleanup decides whether a run
+is still expired. The task requires `READ COMMITTED` for the final check.
+It skips custom subpartitioned months. Plan cleanup for a quiet period
+because event reads and writes can wait during the check and drop.

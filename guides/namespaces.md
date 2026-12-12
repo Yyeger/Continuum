@@ -39,6 +39,13 @@ an ID and another namespace reuses it, an earlier request cannot affect
 the replacement. A guarded await uses completion notifications to wake up
 and reads its result from the journal with the namespace filter applied.
 
+During a rolling upgrade, a node forwards a guarded cancellation directly
+only to engines that support the namespace check. If an older engine owns
+the lease, the caller receives `{:error, :owned_elsewhere}` and the owner
+picks up the pending request on its next heartbeat. Cancellation reads
+run metadata and works even when the current node cannot decode an older
+workflow's input.
+
 The host application still owns authentication and authorization; the guard
 prevents an already-authorized service path from accidentally crossing tenant
 boundaries. For hard isolation, use separate Continuum instances and repos;

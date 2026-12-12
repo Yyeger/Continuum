@@ -148,6 +148,7 @@ defmodule Mix.Tasks.Continuum.ArchiveContinuedChains do
       eligible = MapSet.new(candidate_run_ids(repo, days))
       unless Enum.all?(run_ids, &MapSet.member?(eligible, &1)), do: repo.rollback(:plan_changed)
 
+      Pruner.check_ingress_ownership!(repo, run_ids)
       preserve_signal_keys(repo, run_ids)
       delete_all(repo, Event, run_ids)
       delete_all(repo, Snapshot, run_ids)

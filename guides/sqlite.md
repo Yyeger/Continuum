@@ -117,6 +117,10 @@ before starting the v0.11 runtime.
 
 ## How the runtime adapts
 
+- **Run IDs.** SQLite stores explicit UUIDs as case-sensitive text. Use
+  the exact ID returned by `Continuum.start/3`, including any uppercase
+  characters, for queries, Observer links and signals. PostgreSQL returns
+  lowercase UUIDs.
 - **Fencing.** SQLite has one writer and no row locks. Every Continuum
   transaction that reads, validates a lease token, and then writes starts with
   `BEGIN IMMEDIATE`, so it holds the writer lock from its first read. The CAS

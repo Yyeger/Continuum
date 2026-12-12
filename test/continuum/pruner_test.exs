@@ -90,6 +90,23 @@ defmodule Continuum.PrunerTest do
              )
   end
 
+  test "legacy ID reuse cannot return an unrelated run or delete the original keys" do
+    id = insert_expired_run(idempotency_key: "replacement")
+    insert_idempotency(id, "original")
+
+    assert {:error, :idempotency_conflict} =
+             Continuum.start_unique(PruneFlow, nil,
+               journal: Postgres,
+               idempotency_key: "original"
+             )
+
+    assert {:ok, plan} = Continuum.Pruner.plan(repo: Repo, idempotency_policy: :delete)
+    assert {:error, :idempotency_conflict} = Continuum.Pruner.execute(plan, repo: Repo)
+    assert Repo.get(Run, id)
+    assert Repo.aggregate(RunIngressKey, :count) == 1
+    assert Repo.aggregate(ActivityResult, :count) == 1
+  end
+
   test "active and unexpired runs are skipped while child chains prune before parents" do
     _active = insert_expired_run(state: "suspended", completed_at: nil)
 

@@ -234,6 +234,16 @@ defmodule Continuum.Runtime.SQL do
     if sqlite?(repo), do: column, else: column <> "::text"
   end
 
+  # SQLite stores a supplied UUID as case-sensitive TEXT. Validate its
+  # spelling without rewriting the identifier or redirecting it to a
+  # different row. Raw 16-byte UUIDs still need Ecto's textual encoding.
+  @doc false
+  def cast_run_id(repo, id) do
+    with {:ok, canonical} <- Ecto.UUID.cast(id) do
+      if byte_size(id) == 36 and sqlite?(repo), do: {:ok, id}, else: {:ok, canonical}
+    end
+  end
+
   @doc """
   Encode a run id for a raw query parameter.
   """

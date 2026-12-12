@@ -3,7 +3,7 @@ defmodule Continuum.WorkflowQuery do
 
   alias Continuum.{DurableTerm, Replay, VersionRegistry}
   alias Continuum.Replay.{Bounded, BoundedHistory}
-  alias Continuum.Runtime.{Instance, Journal, NamespacePrecondition}
+  alias Continuum.Runtime.{Instance, Journal, NamespacePrecondition, SQL}
 
   @options ~w(instance journal namespace snapshot timeout_ms max_events max_history_bytes max_payload_bytes)a
 
@@ -76,7 +76,7 @@ defmodule Continuum.WorkflowQuery do
   end
 
   defp load_durable(instance, id, namespace, opts) do
-    with {:ok, id} <- Ecto.UUID.cast(id),
+    with {:ok, id} <- SQL.cast_run_id(instance.repo, id),
          {:ok, run} <-
            BoundedHistory.fetch_run(instance, id, opts[:limits],
              namespace: namespace,

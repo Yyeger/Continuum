@@ -12,7 +12,7 @@ defmodule Continuum.Replay.BoundedHistory do
   def read_consistently(repo, fun) do
     cond do
       repo.in_transaction?() ->
-        fun.()
+        read_in_transaction(repo, fun)
 
       SQL.sqlite?(repo) ->
         {:ok, data} = repo.transaction(fun, mode: :deferred)
@@ -31,6 +31,22 @@ defmodule Continuum.Replay.BoundedHistory do
 
         data
     end
+  end
+
+  # A nested Ecto transaction would reuse the caller's isolation level.
+  # Never change that transaction or mix a scoped run with events read
+  # after its ID was reused. SQLite pins a snapshot on the first read.
+  defp read_in_transaction(repo, fun) do
+    if SQL.sqlite?(repo) or stable_isolation?(repo) do
+      fun.()
+    else
+      {:error, :insufficient_transaction_isolation}
+    end
+  end
+
+  defp stable_isolation?(repo) do
+    [[level]] = repo.query!("SHOW transaction_isolation").rows
+    level in ["repeatable read", "serializable"]
   end
 
   # The CASE expressions apply size limits in the database before transferring

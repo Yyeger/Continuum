@@ -8,8 +8,8 @@ defmodule Continuum.Runtime.ScheduleRunner do
 
   alias Continuum.Activity.Policy
   alias Continuum.DurableTerm
-  alias Continuum.Runtime.{Engine, Instance, ScheduleClaim, SQL}
-  alias Continuum.Schema.Run
+  alias Continuum.Runtime.{Engine, Instance, Lease.Heartbeater, ScheduleClaim, SQL}
+  alias Continuum.Schema.{Run, RunIngressKey}
 
   @default_interval_ms 1_000
   @default_batch_size 25
@@ -32,15 +32,37 @@ defmodule Continuum.Runtime.ScheduleRunner do
     instance = Instance.lookup(Keyword.get(opts, :instance, Continuum))
     batch_size = Keyword.get(opts, :batch_size, @default_batch_size)
 
-    # Match Engine's claim gate, including runtimes configured without a heartbeater.
-    if is_nil(Process.whereis(instance.heartbeater)) or Continuum.ready?(instance: instance) do
-      with {:ok, _count} <- Continuum.RecurringSchedules.materialize(instance, batch_size),
-           {:ok, schedules} <- claim(instance, batch_size) do
-        Enum.each(schedules, &start_schedule(instance, &1))
-        {:ok, length(schedules)}
+    # Reserve before touching the database. Individual engine reservations
+    # don't cover the interval between a batch claim and each engine start.
+    if Process.whereis(instance.heartbeater) do
+      case Heartbeater.reserve_claim(instance, :schedule_batch) do
+        {:ok, reservation} -> dispatch_reserved(instance, batch_size, reservation)
+        {:error, :not_ready} -> {:ok, 0}
       end
     else
-      {:ok, 0}
+      dispatch_batch(instance, batch_size, nil)
+    end
+  end
+
+  defp dispatch_reserved(instance, batch_size, reservation) do
+    dispatch_batch(instance, batch_size, reservation)
+  catch
+    kind, reason ->
+      # A failed handoff must not allow a concurrent drain to report success.
+      Heartbeater.cancel_claim(instance, reservation, :abandoned)
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  else
+    result ->
+      outcome = if match?({:ok, _}, result), do: :finished, else: :abandoned
+      Heartbeater.cancel_claim(instance, reservation, outcome)
+      result
+  end
+
+  defp dispatch_batch(instance, batch_size, reservation) do
+    with {:ok, _count} <- Continuum.RecurringSchedules.materialize(instance, batch_size),
+         {:ok, schedules} <- claim(instance, batch_size) do
+      Enum.each(schedules, &start_schedule(instance, &1, reservation))
+      {:ok, length(schedules)}
     end
   end
 
@@ -169,10 +191,10 @@ defmodule Continuum.Runtime.ScheduleRunner do
     }
   end
 
-  defp start_schedule(instance, schedule) do
+  defp start_schedule(instance, schedule, reservation) do
     notify(instance, schedule, :claimed)
 
-    case try_start(instance, schedule) do
+    case try_start(instance, schedule, reservation) do
       :started -> notify(instance, schedule, :started)
       :ok -> recover_started(instance, schedule)
       {:error, :not_ready} -> release_unstarted(instance, schedule)
@@ -181,20 +203,51 @@ defmodule Continuum.Runtime.ScheduleRunner do
     end
   end
 
-  defp try_start(instance, schedule) do
-    existing_start(instance.repo, schedule) || start_new(instance, schedule)
+  defp try_start(instance, schedule, reservation) do
+    # A drain may have started before this row reached the head of the batch.
+    # Hand it back before decoding or version lookup can spend a retry.
+    if is_nil(reservation) or Heartbeater.claim_ready?(instance, reservation) do
+      existing_start(instance.repo, schedule) || start_new(instance, schedule)
+    else
+      {:error, :not_ready}
+    end
   rescue
     error -> {:error, error}
   end
 
-  # A drain can win the race with Engine's reservation after we claimed the
-  # batch. No engine took this attempt. Older owners remain fenced by the
-  # scheduled state until the next claim increments the attempt again.
+  # Older runners could commit the start before marking the schedule. Never
+  # make that occurrence cancellable again. Check durable ownership inside
+  # the handoff update, even if the input cannot be decoded on this node.
   defp release_unstarted(instance, schedule) do
-    instance.repo.update_all(ScheduleClaim.owned(schedule),
-      set: [state: "scheduled", claimed_at: nil],
-      inc: [attempt: -1]
-    )
+    key = occurrence_key(schedule)
+
+    started =
+      from(r in Run,
+        where: r.id == ^schedule.run_id and r.idempotency_key == ^key,
+        where: r.workflow == ^schedule.workflow and r.namespace == ^schedule.namespace,
+        where: r.version_hash == ^schedule.version_hash
+      )
+
+    # The scoped ingress reservation survives root archival and default pruning.
+    retained =
+      from(k in RunIngressKey,
+        where: k.run_id == ^schedule.run_id and k.idempotency_key == ^key,
+        where: k.workflow == ^schedule.workflow and k.namespace == ^schedule.namespace
+      )
+
+    handoff =
+      from(s in ScheduleClaim.owned(schedule),
+        where: not exists(subquery(started)) and not exists(subquery(retained))
+      )
+
+    case instance.repo.update_all(handoff,
+           set: [state: "scheduled", claimed_at: nil],
+           inc: [attempt: -1]
+         ) do
+      {1, _} -> :ok
+      # The same ownership guard makes recovery a no-op for a lost attempt.
+      {0, _} -> recover_started(instance, schedule, :handoff)
+    end
   end
 
   # A caller can supply a run ID. Only the occurrence's scoped ingress key and
@@ -244,6 +297,9 @@ defmodule Continuum.Runtime.ScheduleRunner do
         {:ok, _run_id} ->
           :started
 
+        {:error, :not_ready} = draining ->
+          draining
+
         {:error, reason} ->
           existing_start(instance.repo, schedule) || start_error(schedule, reason)
       end
@@ -268,8 +324,8 @@ defmodule Continuum.Runtime.ScheduleRunner do
   defp decode_attributes(attrs), do: attrs
 
   # Recover runs committed by older runners before their schedule update.
-  defp recover_started(instance, schedule) do
-    if ScheduleClaim.mark_started(instance.repo, schedule),
+  defp recover_started(instance, schedule, mode \\ :normal) do
+    if ScheduleClaim.mark_started(instance.repo, schedule, mode),
       do: notify(instance, schedule, :started)
   end
 

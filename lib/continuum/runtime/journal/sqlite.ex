@@ -48,6 +48,12 @@ defmodule Continuum.Runtime.Journal.SQLite do
   @impl true
   defdelegate take_snapshot!(instance, snapshot), to: Postgres
 
+  @doc false
+  defdelegate snapshot_source(instance, run_id), to: Postgres
+
+  @doc false
+  defdelegate take_snapshot!(instance, snapshot, source), to: Postgres
+
   defdelegate schedule_activity!(instance, run_id, event, task, lease_token), to: Postgres
 
   @impl true
@@ -135,6 +141,9 @@ defmodule Continuum.Runtime.Journal.SQLite do
 
   @doc false
   defdelegate get_run(instance, run_id, namespace), to: Postgres
+
+  @doc false
+  defdelegate get_run_metadata(instance, run_id, namespace), to: Postgres
 
   @doc false
   defdelegate decode_event(event), to: Postgres

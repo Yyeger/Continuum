@@ -8,6 +8,7 @@ defmodule Mix.Tasks.Continuum.ArchiveContinuedChainsTest do
     ActivityTask,
     Event,
     Run,
+    RunIngressKey,
     Signal,
     Snapshot,
     Timer
@@ -35,6 +36,25 @@ defmodule Mix.Tasks.Continuum.ArchiveContinuedChainsTest do
     Repo.delete_all(Run)
 
     on_exit(fn -> Mix.shell(previous_shell) end)
+  end
+
+  test "archival keeps the root when a legacy start key belongs to a different run" do
+    [root, tail] = insert_chain(2)
+
+    Repo.insert!(%RunIngressKey{
+      namespace: "default",
+      workflow: inspect(ArchivedFlow),
+      idempotency_key: "original",
+      run_id: root,
+      created_at: DateTime.utc_now()
+    })
+
+    assert_raise Mix.Error, ~r/idempotency_conflict/, fn ->
+      Mix.Task.rerun("continuum.archive_continued_chains", ["--older-than", "30d", "--execute"])
+    end
+
+    assert Repo.get(Run, root)
+    assert Repo.get(Run, tail)
   end
 
   test "dry-run reports old non-tail cycles without deleting them" do

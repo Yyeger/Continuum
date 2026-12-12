@@ -11,7 +11,16 @@ defmodule Continuum.ChainSafetyTest do
   alias Continuum.{ActivityOperations, Pruner, Snapshot, Test}
   alias Continuum.Runtime.Instance
   alias Continuum.Runtime.Journal.Postgres
-  alias Continuum.Schema.{ActivityOperation, ActivityTask, Event, Run, RunIngressKey, Signal}
+
+  alias Continuum.Schema.{
+    ActivityOperation,
+    ActivityResult,
+    ActivityTask,
+    Event,
+    Run,
+    RunIngressKey,
+    Signal
+  }
 
   defmodule Echo do
     use Continuum.Workflow, version: 1
@@ -201,6 +210,74 @@ defmodule Continuum.ChainSafetyTest do
     assert {:ok, %{deleted_run_count: 1}} = Pruner.execute(plan, repo: repo)
     assert {:ok, ^root} = Continuum.start(Echo, :new, [run_id: root] ++ opts)
     assert {:ok, %{result: :new}} = Test.drive(root, opts)
+  end
+
+  test "a retained ingress key reserves its run ID across workflows and namespaces",
+       %{repo: repo, opts: opts} do
+    keyed = [idempotency_key: "order-1"] ++ opts
+    assert {:ok, id, :started} = Continuum.start_unique(Echo, :original, keyed)
+    assert {:ok, %{result: :original}} = Test.drive(id, opts)
+    expire(repo, id)
+    assert {:ok, plan} = Pruner.plan(repo: repo)
+    assert {:ok, %{deleted_run_count: 1}} = Pruner.execute(plan, repo: repo)
+
+    assert {:error, :already_exists} = Continuum.start(Echo, :new, [run_id: id] ++ opts)
+
+    assert {:error, :already_exists} =
+             Continuum.start_unique(Wait, :second, [run_id: id] ++ keyed)
+
+    for replacement <- [
+          [idempotency_key: "new"],
+          [namespace: "other", idempotency_key: "order-1"]
+        ] do
+      start = [run_id: id] ++ replacement ++ opts
+      multi = Continuum.Multi.enqueue(Ecto.Multi.new(), :run, Echo, :new, start)
+      assert {:error, :run, :already_exists, _} = repo.transaction(multi, mode: :immediate)
+    end
+
+    assert {:ok, ^id, :existing} = Continuum.start_unique(Echo, :ignored, keyed)
+    refute repo.get(Run, id)
+    assert [%RunIngressKey{run_id: ^id, idempotency_key: "order-1"}] = repo.all(RunIngressKey)
+  end
+
+  test "an activity result alone reserves the original ID unless explicitly deleted",
+       %{repo: repo, opts: opts} do
+    instance = Instance.lookup(opts[:instance])
+
+    for policy <- [:keep, :delete] do
+      {:ok, id} = Continuum.start(Echo, :original, opts)
+      assert {:ok, %{result: :original}} = Test.drive(id, opts)
+
+      repo.insert!(%ActivityResult{
+        activity_module: "Payment",
+        idempotency_key: id,
+        run_id: id,
+        seq: 1,
+        result: :erlang.term_to_binary(:paid),
+        completed_at: DateTime.utc_now()
+      })
+
+      expire(repo, id)
+      assert {:ok, plan} = Pruner.plan(repo: repo, idempotency_policy: policy)
+      assert {:ok, %{deleted_run_count: 1}} = Pruner.execute(plan, repo: repo)
+
+      case policy do
+        :keep ->
+          assert {:error, :already_exists} = Postgres.start_run(instance, id, Echo, :new)
+
+          assert {:error, :already_exists} =
+                   Continuum.start_unique(
+                     Echo,
+                     :new,
+                     [run_id: id, idempotency_key: "new"] ++ opts
+                   )
+
+          refute repo.exists?(RunIngressKey)
+
+        :delete ->
+          assert :ok = Postgres.start_run(instance, id, Echo, :new)
+      end
+    end
   end
 
   test "a waiting parent receives the same result with and without pruning", ctx do

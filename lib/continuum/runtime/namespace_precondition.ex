@@ -17,7 +17,7 @@ defmodule Continuum.Runtime.NamespacePrecondition do
 
       {:ok, namespace} ->
         with {:ok, namespace} <- normalize(namespace),
-             %{namespace: ^namespace} <- get_run(instance, journal, resolved_run_id, namespace) do
+             %{namespace: ^namespace} <- metadata(instance, journal, resolved_run_id, namespace) do
           {:ok, resolved_run_id}
         else
           nil -> {:error, :not_found}
@@ -25,6 +25,14 @@ defmodule Continuum.Runtime.NamespacePrecondition do
         end
     end
   end
+
+  # Authorization and signal contract lookup must work even when this node
+  # cannot decode a workflow's historical input or result.
+  def metadata(instance, journal, id, namespace) when is_durable_journal(journal),
+    do: journal.get_run_metadata(instance, id, namespace)
+
+  def metadata(instance, journal, id, namespace),
+    do: get_run(instance, journal, id, namespace)
 
   # Apply the guard on every read, including after a PubSub wake or a
   # continuation. A pruned run ID can refer to a different namespace by then.

@@ -417,6 +417,8 @@ defmodule Mix.Tasks.Continuum.Gen.Migration do
           ADD PRIMARY KEY (activity_module, idempotency_key)
         \"\"\"
 
+        create index(:continuum_activity_results, [:run_id])
+
         create table(:continuum_snapshots) do
           add :run_id, :uuid, null: false
           add :through_seq, :bigint, null: false
@@ -1255,6 +1257,7 @@ defmodule Mix.Tasks.Continuum.Gen.Migration do
       PRIMARY KEY (activity_module, idempotency_key)
     )
     """,
+    "CREATE INDEX continuum_activity_results_run_id_index ON continuum_activity_results (run_id)",
     """
     CREATE TABLE continuum_snapshots (
       id INTEGER PRIMARY KEY AUTOINCREMENT,

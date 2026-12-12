@@ -51,13 +51,20 @@ defmodule Continuum.Runtime.Lease.Heartbeater do
   end
 
   @doc false
-  def reserve_claim(instance) do
-    GenServer.call(instance.heartbeater, :reserve_claim)
+  def reserve_claim(instance, kind \\ :engine) do
+    GenServer.call(instance.heartbeater, {:reserve_claim, kind})
   end
 
   @doc false
-  def cancel_claim(instance, reservation) when is_reference(reservation) do
-    GenServer.call(instance.heartbeater, {:cancel_claim, reservation})
+  def claim_ready?(instance, reservation) do
+    GenServer.call(instance.heartbeater, {:claim_ready?, reservation})
+  catch
+    :exit, _ -> false
+  end
+
+  @doc false
+  def cancel_claim(instance, reservation, outcome \\ :finished) when is_reference(reservation) do
+    GenServer.call(instance.heartbeater, {:cancel_claim, reservation, outcome})
   end
 
   @doc """
@@ -144,18 +151,23 @@ defmodule Continuum.Runtime.Lease.Heartbeater do
   end
 
   @impl true
-  def handle_call(:reserve_claim, _from, %{lifecycle: :ready} = state) do
-    reservation = make_ref()
+  def handle_call({:reserve_claim, kind}, {owner, _}, %{lifecycle: :ready} = state) do
+    # Engine reservations transfer to the engine on track. The schedule
+    # batch stays with its caller, which can disappear mid-handoff.
+    reservation = if kind == :schedule_batch, do: Process.monitor(owner), else: make_ref()
 
     {:reply, {:ok, reservation},
      %{state | reservations: MapSet.put(state.reservations, reservation)}}
   end
 
-  def handle_call(:reserve_claim, _from, state), do: {:reply, {:error, :not_ready}, state}
+  def handle_call({:reserve_claim, _}, _from, state), do: {:reply, {:error, :not_ready}, state}
 
-  def handle_call({:cancel_claim, reservation}, _from, state) do
-    state = %{state | reservations: MapSet.delete(state.reservations, reservation)}
-    {:reply, :ok, maybe_finish_drain(state)}
+  def handle_call({:claim_ready?, reservation}, _from, state) do
+    {:reply, state.lifecycle == :ready and reservation_member?(state, reservation), state}
+  end
+
+  def handle_call({:cancel_claim, reservation, outcome}, _from, state) do
+    {:reply, :ok, finish_claim(state, reservation, outcome)}
   end
 
   def handle_call({:track, %Lease{} = lease, pid, reservation}, _from, state) do
@@ -222,7 +234,9 @@ defmodule Continuum.Runtime.Lease.Heartbeater do
         {:noreply, state |> untrack_run(run_id) |> maybe_finish_drain()}
 
       :error ->
-        {:noreply, release_worker_down(state, ref)}
+        if reservation_member?(state, ref),
+          do: {:noreply, finish_claim(state, ref, :abandoned)},
+          else: {:noreply, release_worker_down(state, ref)}
     end
   end
 
@@ -261,9 +275,10 @@ defmodule Continuum.Runtime.Lease.Heartbeater do
       drain
       | phase: :killing,
         forced_run_ids: MapSet.union(drain.forced_run_ids, MapSet.new(forced_run_ids)),
-        abandoned_claim_count: MapSet.size(state.reservations)
+        abandoned_claim_count: drain.abandoned_claim_count + MapSet.size(state.reservations)
     }
 
+    Enum.each(state.reservations, &Process.demonitor(&1, [:flush]))
     state = %{state | drain: drain, reservations: MapSet.new()}
     {:noreply, maybe_finish_drain(state)}
   end
@@ -280,6 +295,7 @@ defmodule Continuum.Runtime.Lease.Heartbeater do
       | abandoned_claim_count: state.drain.abandoned_claim_count + MapSet.size(state.reservations)
     }
 
+    Enum.each(state.reservations, &Process.demonitor(&1, [:flush]))
     {:noreply, finish_drain(%{state | drain: drain, reservations: MapSet.new()})}
   end
 
@@ -587,6 +603,23 @@ defmodule Continuum.Runtime.Lease.Heartbeater do
 
   defp valid_reservation?(_state, nil), do: true
   defp valid_reservation?(state, reservation), do: reservation_member?(state, reservation)
+
+  defp finish_claim(state, reservation, outcome) do
+    if reservation_member?(state, reservation) do
+      Process.demonitor(reservation, [:flush])
+
+      state =
+        if outcome == :abandoned and state.lifecycle == :draining do
+          update_in(state.drain.abandoned_claim_count, &(&1 + 1))
+        else
+          state
+        end
+
+      state |> consume_reservation(reservation) |> maybe_finish_drain()
+    else
+      state
+    end
+  end
 
   defp reservation_member?(state, reservation) when is_reference(reservation) do
     MapSet.member?(state.reservations, reservation)

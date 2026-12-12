@@ -354,7 +354,17 @@ defmodule Continuum.Pruner do
     delete_all(repo, ActivityTask, run_ids)
   end
 
+  @doc false
+  def check_ingress_ownership!(repo, run_ids) do
+    # Older releases could reuse an ID while a different workflow's ingress
+    # key survived. Don't destroy the evidence that the key belongs elsewhere.
+    if repo.exists?(Continuum.Runtime.Journal.Postgres.conflicting_ingress_keys(run_ids)),
+      do: repo.rollback(:idempotency_conflict)
+  end
+
   defp delete_idempotency(repo, run_ids) do
+    check_ingress_ownership!(repo, run_ids)
+
     {activity_results, _} =
       repo.delete_all(from(result in ActivityResult, where: result.run_id in ^run_ids))
 

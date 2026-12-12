@@ -51,6 +51,19 @@ defmodule Continuum.SQLite.JournalTest do
     assert :ok = Continuum.cancel(id, instance: instance, namespace: "tenant-b")
   end
 
+  test "Observer can cancel a historical run without decoding its input", %{instance: instance} do
+    id = Ecto.UUID.generate()
+    :ok = SQLite.start_run(instance, id, Flow, %{}, namespace: "tenant-a")
+    name = "retired_input_" <> Ecto.UUID.generate()
+
+    SQLiteRepo.update_all(from(r in Run, where: r.id == ^id),
+      set: [version_hash: "unavailable", input: <<131, 119, byte_size(name), name::binary>>]
+    )
+
+    assert :ok = Continuum.Observer.cancel_run(id, instance: instance, namespace: "tenant-a")
+    assert SQLiteRepo.get!(Run, id).state == "cancelled"
+  end
+
   describe "runs" do
     test "start, read, complete, and fail", %{instance: instance} do
       completed = Ecto.UUID.generate()
@@ -205,14 +218,15 @@ defmodule Continuum.SQLite.JournalTest do
 
     test "snapshots bound the history handed to a resuming engine", %{instance: instance} do
       run_id = start!(instance)
-      Enum.each(0..3, &SQLite.append!(instance, run_id, side_effect(&1, &1), nil))
 
-      snapshot = %Continuum.Snapshot{
-        run_id: run_id,
-        through_seq: 1,
-        version_hash: <<1, 2, 3>>,
-        taken_at: ~U[2026-10-18 12:00:00.000000Z]
-      }
+      Enum.each(0..3, fn seq ->
+        event = Map.put(side_effect(seq, seq), :command_id, {:side_effect, seq})
+        SQLite.append!(instance, run_id, event, nil)
+      end)
+
+      prefix = Enum.take(SQLite.load(instance, run_id), 2)
+      hash = SQLiteRepo.get!(Run, run_id).version_hash
+      {:ok, snapshot} = Continuum.Snapshot.compact(run_id, hash, prefix)
 
       assert :ok = SQLite.take_snapshot!(instance, snapshot)
       assert :ok = SQLite.take_snapshot!(instance, snapshot)

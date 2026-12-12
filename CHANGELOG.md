@@ -26,6 +26,18 @@
 - Preserve the schedule retry budget during drain and the cron cursor
   when a timezone lookup fails during a repeated hour. Support Observer
   navigation when mounted at `/`.
+- Discard delayed snapshots when a manual retry changed the history or
+  the original run was pruned. Recheck PostgreSQL partitions under lock
+  before dropping expired events.
+- Reserve run IDs while ingress keys or activity results survive pruning.
+  Report `:idempotency_conflict` if a legacy key points to an unrelated run.
+- Forward guarded cancellations only to compatible engines. Observer can
+  cancel a run without decoding its historical input.
+- Track schedule batches through drain and identify overlapping occurrences
+  by their original workflow, namespace and start key.
+- Reject scoped PostgreSQL replay in a caller's transaction with insufficient
+  isolation. Keep SQLite UUID spelling consistent across queries and Observer,
+  and register PostgreSQL engines under the database's canonical UUID.
 
 These fixes require no additional migration after v0.11.0.
 

@@ -307,6 +307,46 @@ defmodule Continuum.WorkflowQueryTest do
     assert state(repo) == before
   end
 
+  test "an uppercase UUID resolves to the same run in queries and Observer", %{
+    opts: opts,
+    repo: repo
+  } do
+    id = String.upcase(Ecto.UUID.generate())
+    assert {:ok, started_id} = Continuum.start(Approval, nil, [run_id: id] ++ opts)
+    assert started_id == if(repo == Continuum.Test.Repo, do: String.downcase(id), else: id)
+    :ok = Continuum.Test.drive_until_state(id, [:suspended], opts)
+    assert {:ok, :waiting} = Continuum.query(id, :status, opts)
+    scope = %{instance: opts[:instance], allowed: ["retail"]}
+    assert "retail" = Continuum.Observer.Scope.run_namespace(scope, id)
+    assert {:ok, %{namespace: "retail"}} = Continuum.Observer.get_run(id, opts)
+
+    assert {:ok, %{entries: [%{type: :signal_awaited}]}} =
+             Continuum.Observer.list_events(id, opts)
+
+    assert :ok = Continuum.signal(id, :decision, :approved, opts)
+    assert {:ok, %{state: :completed}} = Continuum.Test.drive(id, opts)
+    assert {:ok, :approved} = Continuum.query(id, :status, opts)
+    assert {:ok, %{outcome: :completed}} = Continuum.Observer.replay_report(id, opts)
+  end
+
+  test "direct scoped replay checks the isolation of an existing transaction", %{
+    repo: repo,
+    opts: opts
+  } do
+    {:ok, id} = Continuum.start(Approval, nil, opts)
+    :ok = Continuum.Test.drive_until_state(id, [:suspended], opts)
+
+    assert {:ok, result} = repo.transaction(fn -> Continuum.Replay.of_run(id, opts) end)
+
+    if repo == Continuum.Test.Repo do
+      assert {:error, :insufficient_transaction_isolation} = result
+    else
+      assert {:ok, %{outcome: :suspended}} = result
+    end
+
+    assert :ok = Continuum.cancel(id, opts)
+  end
+
   test "timeouts are bounded", %{opts: opts, instance: instance, journal: journal} do
     id = Ecto.UUID.generate()
     :ok = journal.start_run(instance, id, Forever, :input, namespace: "retail")

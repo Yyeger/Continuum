@@ -108,6 +108,56 @@ defmodule Continuum.NamespacePreconditionTest do
     assert Repo.get!(Run, run_id).state == "cancelled"
   end
 
+  test "a guarded remote cancellation reaches an upgraded engine immediately" do
+    registry = __MODULE__.EmptyRegistry
+    start_supervised!({Registry, keys: :unique, name: registry})
+    {:ok, id} = Continuum.start(ApprovalFlow, %{}, journal: Postgres, namespace: "tenant-a")
+    assert_eventually(fn -> Repo.get!(Run, id).state == "suspended" end)
+
+    # Hide the local registration so this caller must forward through :pg.
+    instance = %{Instance.default() | registry: registry}
+
+    assert :ok =
+             Continuum.cancel(id, instance: instance, journal: Postgres, namespace: "tenant-a")
+
+    assert Repo.get!(Run, id).state == "cancelled"
+  end
+
+  test "a legacy remote owner receives no guarded call and picks up the request on renewal" do
+    id = start_unleased()
+    {:ok, lease} = Lease.acquire(id, repo: Repo, owner: "legacy-node")
+    name = "retired_input_" <> Ecto.UUID.generate()
+
+    Repo.update_all(from(r in Run, where: r.id == ^id),
+      set: [input: <<131, 119, byte_size(name), name::binary>>]
+    )
+
+    parent = self()
+
+    legacy =
+      spawn(fn ->
+        receive do
+          {:"$gen_call", from, message} ->
+            send(parent, {:legacy_call, message})
+            GenServer.reply(from, :ok)
+        end
+      end)
+
+    on_exit(fn -> Process.exit(legacy, :kill) end)
+    :ok = :pg.join(:continuum, {Instance.default().name, id}, legacy)
+
+    assert {:error, :not_found} = Continuum.Observer.cancel_run(id, namespace: "tenant-b")
+    refute Repo.get!(Run, id).cancel_requested_at
+    assert {:error, :owned_elsewhere} = Continuum.Observer.cancel_run(id, namespace: "tenant-a")
+    assert Process.alive?(legacy)
+    refute_received {:legacy_call, _}
+    assert {:ok, :cancel_requested} = Lease.renew(id, lease.owner, lease.token, repo: Repo)
+
+    # The original protocol remains available for calls without a namespace.
+    assert :ok = Continuum.cancel(id, journal: Postgres)
+    assert_received {:legacy_call, :cancel}
+  end
+
   test "a replacement after contract lookup cannot receive a signal or a wakeup" do
     for delivery <- [:ordinary, :unique] do
       id = start_unleased()

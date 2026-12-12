@@ -81,7 +81,7 @@ defmodule Mix.Tasks.Continuum.PartitionsTest do
 
     Repo.update_all(
       from(r in Continuum.Schema.Run, where: r.id == ^run_id),
-      set: [retention_until: ~U[2000-02-01 00:00:00Z]]
+      set: [state: "completed", retention_until: ~U[2000-02-01 00:00:00Z]]
     )
 
     payload = :erlang.term_to_binary(%{type: :side_effect, kind: :user, payload: :expired})
@@ -124,6 +124,26 @@ defmodule Mix.Tasks.Continuum.PartitionsTest do
 
     assert partition in execute_partitions
     assert execute_count == length(execute_partitions)
+  end
+
+  test "drop_old skips a custom subpartitioned month and active runs with stale deadlines" do
+    Repo.query!("""
+    CREATE TABLE continuum_events_y1991_m01 PARTITION OF continuum_events
+    FOR VALUES FROM ('1991-01-01') TO ('1991-02-01') PARTITION BY RANGE (inserted_at)
+    """)
+
+    Mix.Task.rerun("continuum.partitions.create", ["1991-02", "--execute"])
+    run_id = Ecto.UUID.generate()
+    :ok = Postgres.start_run(Continuum.Runtime.Instance.default(), run_id, SomeWorkflow, %{})
+
+    Repo.update_all(from(r in Continuum.Schema.Run, where: r.id == ^run_id),
+      set: [retention_until: ~U[1991-03-01 00:00:00Z]]
+    )
+
+    insert_event(run_id, 0, :erlang.term_to_binary(:active), ~U[1991-02-03 00:00:00Z])
+    Mix.Task.rerun("continuum.partitions.drop_old", ["--older-than", "180d", "--execute"])
+    assert partition_exists?("continuum_events_y1991_m01")
+    assert partition_exists?("continuum_events_y1991_m02")
   end
 
   test "drop_old honors the older-than cutoff" do

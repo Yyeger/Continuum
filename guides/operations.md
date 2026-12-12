@@ -156,6 +156,12 @@ readiness false before pausing claims, is safe to call repeatedly, and never
 waits beyond its deadline plus the bounded engine-stop allowance. Do not route
 new service traffic to a node after its readiness becomes false.
 
+Each active schedule poll counts as one pending claim until every occurrence
+in its batch has started, failed or been returned to the queue. Check
+`Continuum.drained?/1` before shutting down. An `abandoned_claim_count` above
+zero means a batch failed during handoff or the deadline expired with
+claims still in flight.
+
 ## Catch-up Backstop
 
 The signal router periodically recovers notifications missed after durable

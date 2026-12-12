@@ -62,6 +62,24 @@ would match too broadly and could hide replay drift.
 
 ## Operational Notes
 
+The durable snapshotter prepares a snapshot outside the write transaction.
+Before saving it, Continuum locks the run and checks its workflow, version,
+namespace, start time and a source event's database key. Ordinary appends
+can leave a valid prefix intact. A manual retry extends the original activity
+step, so a delayed snapshot ending at the superseded failure is skipped.
+Pruning the run also invalidates pending writes, even if a new run reuses
+the UUID.
+
+The low-level journal call `take_snapshot!/2` accepts trusted restores
+without the snapshotter's source metadata. It checks the workflow version
+and compares complete steps against retained events. If a partition has
+expired, only a terminal run can accept a restore missing its raw prefix.
+The copy must be at least as recent as the run's start. If all raw events
+are gone, it must also have been taken at or after completion. Missing
+events cannot be verified independently. Keep the snapshot with the
+original run's metadata and restore it only to that run. Stale candidates
+are skipped, so a return of `:ok` does not prove a new row was inserted.
+
 Keep snapshots disabled unless you have a workflow whose replay cost is
 dominated by old journal history. For high-value workflows, run replay tests
 both with and without snapshots and compare results.

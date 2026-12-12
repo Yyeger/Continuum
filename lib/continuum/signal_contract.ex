@@ -78,7 +78,7 @@ defmodule Continuum.SignalContract do
           {:ok, contracts()} | {:error, term()}
   def contracts_for_run(%Instance{} = instance, journal, run_id, namespace \\ nil) do
     if function_exported?(journal, :get_run, 2) do
-      case NamespacePrecondition.get_run(instance, journal, run_id, namespace) do
+      case NamespacePrecondition.metadata(instance, journal, run_id, namespace) do
         nil ->
           {:error, :not_found}
 

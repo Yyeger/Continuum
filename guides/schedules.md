@@ -21,11 +21,12 @@ delayed attempt cannot create a run or change the newer attempt's outcome.
 UTC timestamps may use whole seconds, milliseconds or microseconds. Continuum
 pads missing fractional digits when writing the schedule.
 
-When you call `Continuum.drain/1`, that runtime stops polling for due starts
-and generating recurring occurrences. If a drain prevents a claimed start,
-the runner makes it immediately available to another runtime with the same
-due time and retry budget. The definition's missed-occurrence policy still
-applies when polling resumes.
+When you call `Continuum.drain/1`, that runtime stops accepting new schedule
+polls. Drain waits for each in-flight batch to finish. The runner returns
+unstarted occurrences with their original due time and retry budget so a
+ready peer can claim them immediately. A batch stalled past the drain deadline
+counts toward `abandoned_claim_count` and leaves readiness `:degraded`.
+If the node stops then, a peer can recover stale claims after 30 seconds.
 
 If you supply `:run_id`, choose a fresh UUID. The runner verifies the occurrence's
 ingress key, namespace, workflow version and input before accepting an existing
@@ -223,6 +224,11 @@ Both policies are required, so behavior after downtime is a deliberate choice:
 | `overlap: :skip` | Record a `skipped` occurrence if earlier work is queued, starting, or has an active run in its continuation chain. |
 | `missed: :catch_up` | Generate overdue occurrences oldest first, subject to the catch-up budget. |
 | `missed: :skip` | Coalesce overdue times into the most recent due occurrence, then advance beyond now. Older omitted times do not create rows. |
+
+Overlap checks follow the original schedule's ingress key, workflow and
+namespace through continuations, including after the root is archived.
+An unrelated workflow that reuses a run ID after pruning cannot suppress
+a new occurrence or a backfill.
 
 `max_catch_up` is 1–100 (default 10) per definition per poll. The runner batch
 size also caps total generated occurrences across definitions. Skipped overlaps
