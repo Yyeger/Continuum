@@ -138,7 +138,7 @@ defmodule Mix.Tasks.Continuum.ArchiveContinuedChains do
   defp delete_run_ids(_repo, [], _days), do: 0
 
   defp delete_run_ids(repo, run_ids, days) do
-    SQL.transaction(repo, fn ->
+    SQL.history_transaction(repo, fn ->
       Pruner.lock_parents!(repo, run_ids)
 
       from(r in Run, where: r.id in ^run_ids, order_by: r.id, select: r.id)

@@ -28,10 +28,16 @@ ready peer can claim them immediately. A batch stalled past the drain deadline
 counts toward `abandoned_claim_count` and leaves readiness `:degraded`.
 If the node stops then, a peer can recover stale claims after 30 seconds.
 
-If you supply `:run_id`, choose a fresh UUID. The runner verifies the occurrence's
-ingress key, namespace, workflow version and input before accepting an existing
-run after a crash. A conflicting run ID or a key reserved by another run fails
-the schedule immediately. Reserve the `schedule:<schedule_id>` key for the runner.
+If you supply `:run_id`, choose a fresh UUID. During dispatch and drain,
+recovery checks a surviving run's ingress key, namespace, workflow, version
+and input. A conflict goes back to a ready runner during drain and fails
+on dispatch. Reserve the `schedule:<schedule_id>` key for the runner.
+
+After archival or pruning removes the root, its retained ingress key can
+still prove that the occurrence started. The key must match the namespace,
+workflow, schedule ID and run ID. Recovery can then finish even when the
+original workflow version or input is no longer readable. A live continuation
+still counts toward the definition's overlap policy.
 
 Inspect or cancel a schedule before dispatch starts:
 

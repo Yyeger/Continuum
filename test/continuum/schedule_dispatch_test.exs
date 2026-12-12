@@ -254,8 +254,9 @@ defmodule Continuum.ScheduleDispatchTest do
     assert_overlap(ctx, slot, :scheduled)
   end
 
-  test "an active scheduled continuation still counts after its root is archived", ctx do
-    %{repo: repo, opts: opts} = ctx
+  test "a reclaimed occurrence protects a live continuation after archival and code removal",
+       ctx do
+    %{repo: repo, opts: opts, due: due} = ctx
     slot = first_occurrence(ctx, :first)
     assert {:ok, 1} = ScheduleRunner.dispatch_once(opts)
     :ok = Test.drive_until_state(slot.run_id, [:completed], opts)
@@ -264,6 +265,23 @@ defmodule Continuum.ScheduleDispatchTest do
     # Archival removes the completed prefix and preserves the ingress key.
     repo.delete_all(from(e in Event, where: e.run_id == ^slot.run_id))
     repo.delete_all(from(r in Run, where: r.id == ^slot.run_id))
+    assert RecurringSchedules.outstanding?(repo, slot.recurring_schedule_id)
+
+    # A legacy runner committed the run but never marked the schedule started.
+    # This node no longer has the workflow version pinned by that occurrence.
+    repo.update_all(from(s in Schedule, where: s.id == ^slot.id),
+      set: [
+        state: "starting",
+        started_at: nil,
+        claimed_at: DateTime.add(due, -60),
+        attempt: 11,
+        version_hash: :crypto.strong_rand_bytes(32)
+      ]
+    )
+
+    assert {:ok, 1} = ScheduleRunner.dispatch_once(opts)
+    assert %{state: "started", attempt: 12, last_error: nil} = repo.get!(Schedule, slot.id)
+    refute repo.get(Run, slot.run_id)
     assert_overlap(ctx, slot, :skipped)
   end
 
@@ -333,13 +351,51 @@ defmodule Continuum.ScheduleDispatchTest do
   test "draining a stale claim recovers a legacy committed start without reopening cancellation",
        ctx do
     {id, run_id} = legacy_start(ctx, "billing")
+    # INTEGER_EXT is another valid encoding of the same small integer.
+    ctx.repo.update_all(from(r in Run, where: r.id == ^run_id), set: [input: <<131, 98, 7::32>>])
     drain_reclaim(ctx, id)
     assert ctx.repo.get!(Run, run_id).state == "running"
     assert {:ok, %{state: :started, attempt: 11, last_error: nil}} = Schedules.get(id, ctx.opts)
     assert {:error, :already_started} = Schedules.cancel(id, ctx.opts)
   end
 
+  test "a retained key cannot hide a surviving run's different version during drain", ctx do
+    assert_mismatched_start(ctx, version_hash: :crypto.strong_rand_bytes(32))
+  end
+
+  test "a retained key cannot hide a surviving run's different input during drain", ctx do
+    assert_mismatched_start(ctx, input: :erlang.term_to_binary(7.0))
+  end
+
+  defp assert_mismatched_start(%{repo: repo, opts: opts} = ctx, changes) do
+    {id, run_id} = legacy_start(ctx, "billing")
+    repo.update_all(from(r in Run, where: r.id == ^run_id), set: changes)
+    assert repo.exists?(from(k in RunIngressKey, where: k.run_id == ^run_id))
+    drain_reclaim(ctx, id)
+
+    assert {:ok, %{state: :scheduled, attempt: 11}} = Schedules.get(id, opts)
+    peer = start_runtime(__MODULE__.Peer, repo)
+    assert {:ok, 1} = ScheduleRunner.dispatch_once(peer)
+    assert {:ok, %{state: :failed, last_error: error}} = Schedules.get(id, peer)
+    assert error =~ "run_id_collision"
+    assert repo.get!(Run, run_id).state == "running"
+  end
+
   test "drain recovers a pruned start from its ingress key without decoding the input", ctx do
+    id = pruned_start(ctx)
+    drain_reclaim(ctx, id)
+    assert %{state: "started", attempt: 11, last_error: nil} = ctx.repo.get!(Schedule, id)
+    assert {:error, :already_started} = Schedules.cancel(id, ctx.opts)
+  end
+
+  test "dispatch recovers a pruned start before decoding the input", ctx do
+    id = pruned_start(ctx)
+    assert {:ok, 1} = ScheduleRunner.dispatch_once(ctx.opts)
+    assert %{state: "started", attempt: 12, last_error: nil} = ctx.repo.get!(Schedule, id)
+    assert {:error, :already_started} = Schedules.cancel(id, ctx.opts)
+  end
+
+  defp pruned_start(ctx) do
     %{repo: repo, due: due} = ctx
     {id, run_id} = legacy_start(ctx, "billing")
 
@@ -350,11 +406,8 @@ defmodule Continuum.ScheduleDispatchTest do
     assert {:ok, plan} = Pruner.plan(repo: repo)
     assert {:ok, %{deleted_run_count: 1}} = Pruner.execute(plan, repo: repo)
     repo.update_all(from(s in Schedule, where: s.id == ^id), set: [input: <<"broken">>])
-    drain_reclaim(ctx, id)
-
     refute repo.get(Run, run_id)
-    assert %{state: "started", attempt: 11, last_error: nil} = repo.get!(Schedule, id)
-    assert {:error, :already_started} = Schedules.cancel(id, ctx.opts)
+    id
   end
 
   test "drain ignores an identical run ID and ingress key in another namespace", ctx do

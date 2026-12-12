@@ -90,13 +90,10 @@ defmodule Continuum.Runtime.Journal.Postgres do
         trace_context: Keyword.get(opts, :trace_context)
       })
       |> stamp_sqlite_defaults([:started_at])
-      |> Ecto.Changeset.unique_constraint(:id, name: :continuum_runs_pkey)
       |> Ecto.Changeset.unique_constraint(:idempotency_key,
         name: :continuum_runs_ingress_key_idx
       )
-      # SQLite reports unique violations by column list; ecto_sqlite3 derives
-      # these names from the columns of the same two indexes.
-      |> Ecto.Changeset.unique_constraint(:id, name: :continuum_runs_id_index)
+      # SQLite reports unique violations by column list.
       |> Ecto.Changeset.unique_constraint(:idempotency_key,
         name: @sqlite_ingress_key_constraint
       )
@@ -130,6 +127,11 @@ defmodule Continuum.Runtime.Journal.Postgres do
   # A fresh statement sees the references left by pruning or archival. Only
   # the exact ingress reservation just made by this transaction is ours.
   defp insert_incarnation(changeset) do
+    changeset =
+      changeset
+      |> Ecto.Changeset.unique_constraint(:id, name: :continuum_runs_pkey)
+      |> Ecto.Changeset.unique_constraint(:id, name: :continuum_runs_id_index)
+
     with {:ok, run} <- repo().insert(changeset) do
       references =
         from(r in Run,
@@ -150,6 +152,18 @@ defmodule Continuum.Runtime.Journal.Postgres do
         )
 
       if repo().exists?(reserved), do: {:error, :already_exists}, else: {:ok, run}
+    end
+  end
+
+  # A derived ID can also be occupied by an unrelated explicit start. Only
+  # the run's primary key collision allows trying another derived candidate.
+  defp insert_descendant(changeset) do
+    case insert_incarnation(changeset) do
+      {:error, %Ecto.Changeset{errors: [id: {_, metadata}]}} = error ->
+        if metadata[:constraint] == :unique, do: {:error, :already_exists}, else: error
+
+      other ->
+        other
     end
   end
 
@@ -659,7 +673,7 @@ defmodule Continuum.Runtime.Journal.Postgres do
             inserted_at: now
           })
 
-        with {:ok, _child} <- insert_incarnation(child_changeset),
+        with {:ok, _child} <- insert_descendant(child_changeset),
              {:ok, _event} <- repo().insert(event_changeset) do
           :ok
         else
@@ -949,7 +963,7 @@ defmodule Continuum.Runtime.Journal.Postgres do
               |> stamp_sqlite_defaults([:started_at])
 
             with {:ok, _event} <- repo().insert(event_changeset),
-                 {:ok, _next} <- insert_incarnation(next_changeset),
+                 {:ok, _next} <- insert_descendant(next_changeset),
                  :ok <-
                    cas_update_run(run_id, lease_token, %{
                      state: "completed",
@@ -1285,7 +1299,7 @@ defmodule Continuum.Runtime.Journal.Postgres do
 
   defp retry_discarded_activity_with_repo!(task_id, policy, operator, reason) do
     result =
-      transaction(fn ->
+      SQL.history_transaction(repo(), fn ->
         task = repo().one(for_update(from(t in ActivityTask, where: t.id == ^task_id)))
 
         if is_nil(task), do: repo().rollback(:activity_task_not_found)

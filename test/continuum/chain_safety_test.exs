@@ -31,6 +31,16 @@ defmodule Continuum.ChainSafetyTest do
     def run(value), do: value
   end
 
+  defmodule Payment do
+    use Continuum.Activity
+    def charge(_), do: :paid
+  end
+
+  defmodule Charge do
+    use Continuum.Workflow
+    def run(key), do: activity(Payment.charge(key), idempotency_key: key)
+  end
+
   defmodule Parent do
     use Continuum.Workflow, version: 1
 
@@ -245,17 +255,10 @@ defmodule Continuum.ChainSafetyTest do
     instance = Instance.lookup(opts[:instance])
 
     for policy <- [:keep, :delete] do
-      {:ok, id} = Continuum.start(Echo, :original, opts)
-      assert {:ok, %{result: :original}} = Test.drive(id, opts)
-
-      repo.insert!(%ActivityResult{
-        activity_module: "Payment",
-        idempotency_key: id,
-        run_id: id,
-        seq: 1,
-        result: :erlang.term_to_binary(:paid),
-        completed_at: DateTime.utc_now()
-      })
+      key = Ecto.UUID.generate()
+      {:ok, id} = Continuum.start(Charge, key, opts)
+      assert {:ok, %{result: :paid}} = Test.drive(id, opts)
+      assert repo.get_by!(ActivityResult, idempotency_key: key).run_id == id
 
       expire(repo, id)
       assert {:ok, plan} = Pruner.plan(repo: repo, idempotency_policy: policy)
@@ -277,6 +280,56 @@ defmodule Continuum.ChainSafetyTest do
         :delete ->
           assert :ok = Postgres.start_run(instance, id, Echo, :new)
       end
+    end
+  end
+
+  test "an old activity result without an ingress key survives deletion of a replacement",
+       %{repo: repo, opts: opts} do
+    {:ok, id} = Continuum.start(Echo, :replacement, opts)
+    assert {:ok, %{result: :replacement}} = Test.drive(id, opts)
+    expire(repo, id)
+    refute repo.exists?(RunIngressKey)
+
+    original =
+      repo.insert!(%ActivityResult{
+        activity_module: Atom.to_string(Payment),
+        idempotency_key: "payment",
+        run_id: id,
+        seq: 1,
+        result: :erlang.term_to_binary(:paid),
+        completed_at: DateTime.add(DateTime.utc_now(), -30, :day)
+      })
+
+    assert {:ok, plan} = Pruner.plan(repo: repo, idempotency_policy: :delete)
+    assert {:error, :idempotency_conflict} = Pruner.execute(plan, repo: repo)
+    assert repo.get!(Run, id).state == "completed"
+    assert repo.one!(ActivityResult) == original
+    assert {:ok, keep} = Pruner.plan(repo: repo)
+    assert {:ok, %{deleted_run_count: 1}} = Pruner.execute(keep, repo: repo)
+    assert repo.one!(ActivityResult) == original
+  end
+
+  test "a matching task that reused an older cached result does not own it", %{
+    repo: repo,
+    opts: opts
+  } do
+    {:ok, id} = Continuum.start(Charge, "payment", opts)
+    assert {:ok, %{result: :paid}} = Test.drive(id, opts)
+    expire(repo, id)
+    assert {:ok, plan} = Pruner.plan(repo: repo, idempotency_policy: :delete)
+
+    result = repo.one!(ActivityResult)
+
+    for fields <- [
+          [completed_at: DateTime.add(DateTime.utc_now(), -30, :day)],
+          [completed_at: result.completed_at, idempotency_key: "unrelated"],
+          [idempotency_key: "payment", activity_module: "Elixir.Other"]
+        ] do
+      repo.update_all(ActivityResult, set: fields)
+      assert {:error, :idempotency_conflict} = Pruner.execute(plan, repo: repo)
+      assert repo.exists?(ActivityTask)
+      assert repo.exists?(ActivityResult)
+      assert repo.exists?(Event)
     end
   end
 

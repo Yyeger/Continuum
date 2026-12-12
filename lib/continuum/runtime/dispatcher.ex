@@ -14,9 +14,11 @@ defmodule Continuum.Runtime.Dispatcher do
 
   alias Continuum.{
     DurableTerm,
+    DurableTermError,
     Runtime.Engine,
     Runtime.Instance,
     Runtime.Journal,
+    Runtime.JournalError,
     Runtime.Lease,
     Runtime.SQL,
     Telemetry
@@ -44,7 +46,11 @@ defmodule Continuum.Runtime.Dispatcher do
     ttl_seconds = Keyword.get(opts, :ttl_seconds, @default_ttl_seconds)
 
     with {:ok, claimed} <- claim(instance, owner, batch_size, ttl_seconds) do
-      Enum.each(claimed, &start_engine(instance, &1))
+      # PostgreSQL does not guarantee UPDATE ... RETURNING order. Honor
+      # cancellations before attempting to decode any ordinary run.
+      {cancellations, ready} = Enum.split_with(claimed, & &1.cancel_requested_at)
+      Enum.each(cancellations, &cancel_claim(instance, &1))
+      Enum.each(ready, &resume_claim(instance, &1))
 
       Telemetry.execute([:continuum, :dispatcher, :polled], %{count: length(claimed)}, %{
         instance: instance.name,
@@ -149,10 +155,11 @@ defmodule Continuum.Runtime.Dispatcher do
       SELECT id
       FROM continuum_runs
       WHERE state IN ('running', 'suspended')
-        AND (state = 'running' OR next_wakeup_at IS NULL OR next_wakeup_at <= now())
+        AND (cancel_requested_at IS NOT NULL OR state = 'running'
+             OR next_wakeup_at IS NULL OR next_wakeup_at <= now())
         AND (lease_owner IS NULL OR lease_expires_at < now())
         #{skip_local_sql}
-      ORDER BY next_wakeup_at NULLS FIRST, started_at
+      ORDER BY cancel_requested_at NULLS LAST, next_wakeup_at NULLS FIRST, started_at
       FOR UPDATE SKIP LOCKED
       LIMIT $2
     )
@@ -164,8 +171,9 @@ defmodule Continuum.Runtime.Dispatcher do
         lease_expires_at = now() + make_interval(secs => $3)
     FROM candidates
     WHERE r.id = candidates.id
-    RETURNING r.id::text, r.workflow, r.version_hash, r.input, r.lease_token, r.trace_context,
-              r.cancel_requested_at
+    RETURNING r.id::text, r.workflow, r.version_hash,
+              CASE WHEN r.cancel_requested_at IS NULL THEN r.input END,
+              r.lease_token, r.trace_context, r.cancel_requested_at
     """
 
     case instance.repo.query(sql, [owner, batch_size, ttl_seconds] ++ extra_params) do
@@ -183,13 +191,15 @@ defmodule Continuum.Runtime.Dispatcher do
     {skip_local_sql, extra_params} = skip_local_engines_sqlite(instance)
 
     sql = """
-    SELECT id, workflow, version_hash, input, trace_context
+    SELECT id, workflow, version_hash,
+           CASE WHEN cancel_requested_at IS NULL THEN input END, trace_context
     FROM continuum_runs
     WHERE state IN ('running', 'suspended')
-      AND (state = 'running' OR next_wakeup_at IS NULL OR next_wakeup_at <= ?1)
+      AND (cancel_requested_at IS NOT NULL OR state = 'running'
+           OR next_wakeup_at IS NULL OR next_wakeup_at <= ?1)
       AND (lease_owner IS NULL OR lease_expires_at < ?1)
       #{skip_local_sql}
-    ORDER BY next_wakeup_at NULLS FIRST, started_at
+    ORDER BY cancel_requested_at NULLS LAST, next_wakeup_at NULLS FIRST, started_at
     LIMIT ?2
     """
 
@@ -210,9 +220,15 @@ defmodule Continuum.Runtime.Dispatcher do
 
   defp skip_local_engines_sqlite(instance) do
     case Instance.local_run_ids(instance, @max_local_exclusions) do
-      [] -> {"", []}
-      :too_many -> {"", []}
-      ids -> {"AND id NOT IN (SELECT value FROM json_each(?3))", [Jason.encode!(ids)]}
+      [] ->
+        {"", []}
+
+      :too_many ->
+        {"", []}
+
+      ids ->
+        {"AND (cancel_requested_at IS NOT NULL OR id NOT IN (SELECT value FROM json_each(?3)))",
+         [Jason.encode!(ids)]}
     end
   end
 
@@ -222,14 +238,22 @@ defmodule Continuum.Runtime.Dispatcher do
   # engine via `Engine.adopt_lease/4` — so this exclusion is an optimisation,
   # which is why it is safe to drop above the cap. A 10k-element array shipped
   # on every one-second poll costs more than the adoptions it avoids.
+  # A pending cancellation can bypass this optimization once the lease
+  # expires, even when a stalled engine is still registered locally.
   #
   # Ids go over as dumped `uuid` values rather than text, so the comparison
   # does not have to cast `id` on every candidate row.
   defp skip_local_engines(instance) do
     case Instance.local_run_ids(instance, @max_local_exclusions) do
-      [] -> {"", []}
-      :too_many -> {"", []}
-      ids -> {"AND NOT (id = ANY($4::uuid[]))", [Enum.map(ids, &Ecto.UUID.dump!/1)]}
+      [] ->
+        {"", []}
+
+      :too_many ->
+        {"", []}
+
+      ids ->
+        {"AND (cancel_requested_at IS NOT NULL OR NOT (id = ANY($4::uuid[])))",
+         [Enum.map(ids, &Ecto.UUID.dump!/1)]}
     end
   rescue
     ArgumentError -> {"", []}
@@ -246,15 +270,56 @@ defmodule Continuum.Runtime.Dispatcher do
        ]) do
     %{
       run_id: run_id,
-      workflow_module: DurableTerm.module_from_binary!(workflow, :workflow),
       workflow: workflow,
       version_hash: version_hash,
-      input: decode_term(input),
+      input: input,
       lease_owner: owner,
       lease_token: token,
       trace_context: trace_context,
       cancel_requested_at: cancel_requested_at
     }
+  end
+
+  # The claimed token fences this write even if the run ID is reused.
+  # Starting an engine would require the original module and can reload
+  # historical input while restoring the trace context.
+  defp cancel_claim(instance, claim) do
+    journal = Journal.for_repo(instance.repo)
+    :ok = journal.cancel_run!(instance, claim.run_id, claim.lease_token)
+
+    Telemetry.execute([:continuum, :run, :cancelled], %{}, %{
+      instance: instance.name,
+      run_id: claim.run_id,
+      workflow: claim.workflow,
+      lease_token: claim.lease_token,
+      trace_context: claim.trace_context
+    })
+  rescue
+    error in JournalError ->
+      # Another owner or a parent cascade may have won since the claim.
+      Logger.debug(
+        "Continuum cancellation skipped for #{claim.run_id}: #{Exception.message(error)}"
+      )
+  end
+
+  defp resume_claim(instance, claim) do
+    module = DurableTerm.module_from_binary!(claim.workflow, :workflow)
+    input = decode_term(claim.input)
+    start_engine(instance, Map.merge(claim, %{workflow_module: module, input: input}))
+  rescue
+    error in DurableTermError ->
+      # One run may require code only available on a different node. Use
+      # the normal unknown-version backoff and continue the rest of the batch.
+      Logger.warning("Continuum dispatcher deferred #{claim.run_id}: #{Exception.message(error)}")
+      defer_claim(instance, claim)
+  end
+
+  defp defer_claim(instance, claim) do
+    journal = Journal.for_repo(instance.repo)
+    journal.release_unknown_version!(instance, claim.run_id, claim.lease_token)
+  rescue
+    error in JournalError ->
+      Logger.debug("Continuum dispatcher lost #{claim.run_id}: #{Exception.message(error)}")
   end
 
   defp start_engine(instance, claim) do

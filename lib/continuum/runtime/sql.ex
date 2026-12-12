@@ -63,6 +63,24 @@ defmodule Continuum.Runtime.SQL do
     end
   end
 
+  # A snapshot writer locks its run but does not update the run row. Taking
+  # that same lock only makes its newly committed snapshot visible if our next
+  # statement gets a fresh read view. Check inside the actual transaction,
+  # including when the caller supplied it. Do not abort a caller's transaction
+  # merely because it uses a different isolation level.
+  @doc false
+  def history_transaction(repo, fun) do
+    guarded = fn ->
+      if sqlite?(repo) or repo.query!("SHOW transaction_isolation").rows == [["read committed"]] do
+        {:ok, fun.()}
+      else
+        {:error, :read_committed_required}
+      end
+    end
+
+    with {:ok, result} <- transaction(repo, guarded), do: result
+  end
+
   defp outer_transaction(repo, fun, opts) do
     previous = Process.put(@after_commit_key, [])
 

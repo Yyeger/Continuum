@@ -5,9 +5,15 @@ defmodule Continuum.PrunerTest do
   alias Continuum.Runtime.Journal.Postgres
   alias Continuum.Schema.{ActivityResult, Event, Run, RunIngressKey, Signal}
 
+  defmodule Store do
+    use Continuum.Activity
+    def save(_), do: :ok
+  end
+
   defmodule PruneFlow do
     use Continuum.Workflow, version: 1
 
+    def run({:save, key}), do: activity(Store.save(key), idempotency_key: key)
     def run(input), do: input
   end
 
@@ -72,8 +78,16 @@ defmodule Continuum.PrunerTest do
   end
 
   test "explicit delete policy removes independent idempotency records" do
-    run_id = insert_expired_run(idempotency_key: "request-delete")
-    insert_idempotency(run_id, "request-delete")
+    {:ok, run_id} =
+      Continuum.Test.start_postgres(PruneFlow, {:save, "payment"},
+        idempotency_key: "request-delete"
+      )
+
+    assert {:ok, %{result: :ok}} = Continuum.Test.drive(run_id)
+
+    Repo.update_all(from(r in Run, where: r.id == ^run_id),
+      set: [retention_until: DateTime.add(DateTime.utc_now(), -1, :day)]
+    )
 
     assert {:ok, plan} =
              Continuum.Pruner.plan(repo: Repo, idempotency_policy: :delete)

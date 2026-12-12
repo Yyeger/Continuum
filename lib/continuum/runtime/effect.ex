@@ -607,8 +607,9 @@ defmodule Continuum.Runtime.Effect do
   Start a child workflow asynchronously and return a `%Continuum.ChildRef{}`.
 
   The child run id is derived deterministically from the parent run id, the
-  start command id, and any `id:` option, so a parent at the same cursor never
-  starts two children on replay. The child inherits the parent's trace context.
+  start command id, and any `id:` option. A durable start skips IDs still
+  reserved by an earlier run. Replay always uses the recorded ID. The child
+  inherits the parent's trace context.
   """
   @doc since: "0.3.0"
   def start_child(workflow, input, opts, {:command, command_base}) do
@@ -1580,11 +1581,11 @@ defmodule Continuum.Runtime.Effect do
   end
 
   defp live_start_child!(ctx, workflow, input, opts, command_id) do
-    child_run_id = deterministic_child_run_id(ctx.run_id, command_id, Keyword.get(opts, :id))
+    journal = child_journal!(ctx, :start_child!, 4)
+    candidate = descendant_id({ctx.run_id, command_id, Keyword.get(opts, :id)})
 
     event = %{
       type: :child_started,
-      child_run_id: child_run_id,
       workflow: workflow,
       input_hash: hash_term(input),
       command_id: command_id,
@@ -1592,25 +1593,23 @@ defmodule Continuum.Runtime.Effect do
     }
 
     child = %{
-      child_run_id: child_run_id,
       workflow: workflow,
       input: input,
       parent_command_id: :erlang.term_to_binary(command_id),
       trace_context: ctx.trace_context,
-      started_event: event,
       # Inherited so a fan-out is testable: an in-memory child starts its own
       # engine, and without the parent's stubs it would call the real activity
       # bodies. The Postgres adapter ignores this — stubs are refused there.
       activity_stubs: ctx.activity_stubs
     }
 
-    :ok =
-      child_journal!(ctx, :start_child!, 4).start_child!(
-        ctx.instance,
-        ctx.run_id,
-        child,
-        ctx.lease_token
-      )
+    {child_run_id, event} =
+      commit_descendant(journal, candidate, fn id ->
+        started = Map.put(event, :child_run_id, id)
+        request = Map.merge(child, %{child_run_id: id, started_event: started})
+        :ok = journal.start_child!(ctx.instance, ctx.run_id, request, ctx.lease_token)
+        started
+      end)
 
     Context.put(
       ctx
@@ -1702,25 +1701,20 @@ defmodule Continuum.Runtime.Effect do
          command_id
        )
        when is_durable_journal(journal) do
-    next_run_id = deterministic_continue_run_id(ctx.run_id, command_id)
+    candidate = descendant_id({:continue_as_new, ctx.run_id, command_id})
 
     event = %{
       type: :run_continued_as_new,
-      next_run_id: next_run_id,
       next_input_hash: hash_term(input),
       command_id: command_id,
       seq: ctx.cursor
     }
 
-    correlation_id =
-      ctx.journal.continue_as_new!(
-        ctx.instance,
-        ctx.run_id,
-        next_run_id,
-        input,
-        event,
-        ctx.lease_token
-      )
+    {next_run_id, correlation_id} =
+      commit_descendant(journal, candidate, fn id ->
+        continued = Map.put(event, :next_run_id, id)
+        journal.continue_as_new!(ctx.instance, ctx.run_id, id, input, continued, ctx.lease_token)
+      end)
 
     Telemetry.execute([:continuum, :run, :continued_as_new], %{}, %{
       from_run_id: ctx.run_id,
@@ -1747,16 +1741,28 @@ defmodule Continuum.Runtime.Effect do
       actual: :continue_as_new
   end
 
-  defp deterministic_continue_run_id(run_id, command_id) do
-    <<u0::48, _::4, u1::12, _::2, u2::62, _rest::binary>> =
-      :crypto.hash(:sha256, :erlang.term_to_binary({:continue_as_new, run_id, command_id}))
+  # Pruning can free the original parent ID while an activity result still
+  # reserves a descendant. Keep the historical first choice. Only the built-in
+  # durable journals guarantee that an ID rejection has rolled back both the
+  # descendant and the event. Each next candidate rechecks the parent's lease,
+  # and replay reads the winning ID directly from the committed event.
+  defp commit_descendant(journal, id, write) do
+    {id, write.(id)}
+  rescue
+    error in Continuum.Runtime.JournalError ->
+      case error.reason do
+        {op, :already_exists}
+        when is_durable_journal(journal) and op in [:start_child_failed, :continue_as_new_failed] ->
+          commit_descendant(journal, descendant_id({:reserved, id}), write)
 
-    Ecto.UUID.load!(<<u0::48, 5::4, u1::12, 2::2, u2::62>>)
+        _ ->
+          reraise error, __STACKTRACE__
+      end
   end
 
-  defp deterministic_child_run_id(parent_run_id, command_id, id_opt) do
+  defp descendant_id(seed) do
     <<u0::48, _::4, u1::12, _::2, u2::62, _rest::binary>> =
-      :crypto.hash(:sha256, :erlang.term_to_binary({parent_run_id, command_id, id_opt}))
+      :crypto.hash(:sha256, :erlang.term_to_binary(seed))
 
     Ecto.UUID.load!(<<u0::48, 5::4, u1::12, 2::2, u2::62>>)
   end

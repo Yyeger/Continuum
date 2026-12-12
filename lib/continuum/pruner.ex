@@ -65,7 +65,14 @@ defmodule Continuum.Pruner do
     error -> {:error, error}
   end
 
-  @doc "Executes a previously returned plan after locking and revalidating it."
+  @doc """
+  Executes a previously returned plan after locking and revalidating it.
+
+  On PostgreSQL, a nonempty plan requires `READ COMMITTED`, otherwise execution
+  returns `{:error, :read_committed_required}`. With `:delete`, execution returns
+  `{:error, :idempotency_conflict}` if a retained key or result cannot be
+  attributed to the planned runs.
+  """
   @spec execute(plan(), keyword()) :: {:ok, map()} | {:error, term()}
   def execute(%{run_ids: []} = plan, _opts) do
     {:ok, Map.merge(plan, %{deleted_run_count: 0, deleted_idempotency_count: 0})}
@@ -73,7 +80,7 @@ defmodule Continuum.Pruner do
 
   def execute(plan, opts) do
     with {:ok, repo} <- fetch_repo(opts) do
-      SQL.transaction(repo, fn -> execute_transaction!(repo, plan) end)
+      SQL.history_transaction(repo, fn -> execute_transaction!(repo, plan) end)
     end
   rescue
     error -> {:error, error}
@@ -236,13 +243,13 @@ defmodule Continuum.Pruner do
       repo.rollback(:child_lineage_changed)
     end
 
-    delete_history(repo, run_ids)
-
     deleted_idempotency_count =
       case plan.idempotency_policy do
         :keep -> 0
         :delete -> delete_idempotency(repo, run_ids)
       end
+
+    delete_history(repo, run_ids)
 
     {deleted_run_count, _} = repo.delete_all(from(r in Run, where: r.id in ^run_ids))
 
@@ -364,6 +371,7 @@ defmodule Continuum.Pruner do
 
   defp delete_idempotency(repo, run_ids) do
     check_ingress_ownership!(repo, run_ids)
+    check_result_ownership!(repo, run_ids)
 
     {activity_results, _} =
       repo.delete_all(from(result in ActivityResult, where: result.run_id in ^run_ids))
@@ -373,6 +381,39 @@ defmodule Continuum.Pruner do
 
     activity_results + ingress_keys
   end
+
+  # A retained result can predate the current run even when there was no
+  # ingress key. Check before deleting the task records. The result sequence
+  # is the originating task's sequence plus one, including parallel batches.
+  # A replacement may have read the cached value at exactly the same step.
+  defp check_result_ownership!(repo, run_ids) do
+    results =
+      from(a in ActivityResult,
+        join: r in Run,
+        on: r.id == a.run_id,
+        left_join: t in ActivityTask,
+        on: t.run_id == a.run_id and t.seq + 1 == a.seq and t.state == "completed",
+        on: a.completed_at > r.started_at and a.completed_at >= t.scheduled_at,
+        on: t.result == a.result,
+        where: a.run_id in ^run_ids,
+        select: {a.activity_module, a.idempotency_key, t.mfa}
+      )
+
+    unless Enum.all?(repo.stream(results), &owned_result?/1),
+      do: repo.rollback(:idempotency_conflict)
+  end
+
+  defp owned_result?({module, key, task}) when is_binary(task) do
+    case Continuum.DurableTerm.decode(task) do
+      {:ok, %{mfa: {mod, _, _}, idempotency_key: ^key}} when is_atom(mod) ->
+        Atom.to_string(mod) == module
+
+      _ ->
+        false
+    end
+  end
+
+  defp owned_result?(_), do: false
 
   defp delete_all(repo, schema, run_ids) do
     repo.delete_all(from(row in schema, where: row.run_id in ^run_ids))

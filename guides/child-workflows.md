@@ -4,8 +4,8 @@ Child workflows let you compose a process out of smaller runs instead of one
 giant `def run/1`. They unlock fan-out/fan-in: a parent starts N children and
 awaits them all.
 
-Child workflows require the Postgres journal — children are independent durable
-runs claimed by the dispatcher.
+On PostgreSQL and SQLite each child is an independent durable run that
+the dispatcher can claim.
 
 ## The three forms
 
@@ -38,11 +38,16 @@ child failed, and `{:error, :child_cancelled}` if it was cancelled.
 
 ## Deterministic child ids
 
-A child's `run_id` is derived deterministically from the parent run id, the
-`start_child` call site, and any `id:` option. A parent at the same cursor never
-starts two children on replay, and a re-run picks up the same child. Use a
-meaningful `id:` (for example the order id) when you want a stable, greppable
-child run id.
+Continuum derives a child's first UUID from the parent run ID, the
+`start_child` command and any `id:` option. A reused parent UUID can lead
+to a child UUID that an earlier activity result still reserves. If a
+candidate is occupied, the durable journal rolls back the attempted start
+and Continuum derives another UUID. The same rule applies to successors
+created by `continue_as_new`.
+
+The journal records the chosen UUID in the transaction that creates the
+new run. Replay uses that recorded ID even if the earlier reservation
+has since expired. Use the returned `ChildRef` to identify a child.
 
 ## How a parent wakes up
 

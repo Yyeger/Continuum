@@ -2,6 +2,10 @@ defmodule Continuum.Cluster.RetentionRaceTest do
   # Use independent PostgreSQL connections, outside the shared SQL sandbox.
   use Continuum.Test.ClusterCase, async: false
 
+  alias Continuum.{ActivityOperations, Pruner}
+  alias Continuum.Runtime.Instance
+  alias Continuum.Schema.Snapshot
+
   defmodule Dependency do
     use Continuum.Activity, retry: [max_attempts: 1]
     def run(_), do: raise("offline")
@@ -18,7 +22,91 @@ defmodule Continuum.Cluster.RetentionRaceTest do
 
   defmodule Value do
     use Continuum.Workflow
+    def run(:continue), do: continue_as_new(:next)
     def run(input), do: Continuum.side_effect(fn -> input end)
+  end
+
+  test "a retry cannot miss a snapshot committed after its repeatable read view" do
+    {:ok, id} = Continuum.Test.start_postgres(RetryFlow, :input)
+    assert {:error, %{state: :failed}} = Continuum.Test.drive(id)
+    task = Repo.one!(from(t in ActivityTask, where: t.run_id == ^id))
+
+    retry = fn ->
+      ActivityOperations.retry(task.id,
+        operator: "test",
+        reason: "dependency recovered",
+        execute: true
+      )
+    end
+
+    assert {:ok, {:error, :read_committed_required}} = with_concurrent_snapshot(id, retry)
+    assert Repo.get!(Run, id).state == "failed"
+    assert Repo.get_by!(Snapshot, run_id: id).through_seq == 1
+    assert {:ok, %{status: :executed}} = retry.()
+    refute Repo.get_by(Snapshot, run_id: id)
+  end
+
+  test "pruning cannot leave a snapshot invisible to the caller's transaction" do
+    {:ok, id} = Continuum.Test.start_postgres(Value, :original)
+    assert {:ok, %{state: :completed}} = Continuum.Test.drive(id)
+
+    Repo.update_all(from(r in Run, where: r.id == ^id),
+      set: [retention_until: ~U[1991-03-01 00:00:00Z]]
+    )
+
+    assert {:ok, %{run_ids: [^id]} = plan} = Pruner.plan(repo: Repo)
+    prune = fn -> Pruner.execute(plan, repo: Repo) end
+
+    assert {:ok, {:error, :read_committed_required}} = with_concurrent_snapshot(id, prune)
+    assert Repo.get!(Run, id).state == "completed"
+    assert Repo.get_by!(Snapshot, run_id: id).through_seq == 0
+    assert {:ok, %{deleted_run_count: 1}} = prune.()
+    refute Repo.get_by(Snapshot, run_id: id)
+  end
+
+  test "archival refuses a pinned transaction without rolling back its caller" do
+    {:ok, id} = Continuum.Test.start_postgres(Value, :continue)
+    assert {:ok, %{result: :next}} = Continuum.Test.drive(id)
+    past = DateTime.add(DateTime.utc_now(), -2, :day)
+
+    Repo.update_all(from(r in Run, where: r.id == ^id),
+      set: [completed_at: past, retention_until: past]
+    )
+
+    archive = fn ->
+      Mix.Task.rerun("continuum.archive_continued_chains", ["--older-than", "1d", "--execute"])
+    end
+
+    assert {:ok, ^id} =
+             Repo.transaction(fn ->
+               Repo.query!("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+               assert_raise Mix.Error, ~r/read_committed_required/, archive
+               Repo.get!(Run, id).id
+             end)
+
+    archive.()
+    refute Repo.get(Run, id)
+  end
+
+  defp with_concurrent_snapshot(id, operation) do
+    Repo.transaction(fn ->
+      Repo.query!("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+      refute Repo.get_by(Snapshot, run_id: id)
+
+      writer =
+        Task.async(fn ->
+          instance = Instance.default()
+          source = Journal.Postgres.snapshot_source(instance, id)
+          events = Journal.Postgres.load(instance, id)
+          {:ok, snapshot} = Continuum.Snapshot.compact(id, source.version_hash, events)
+          :ok = Journal.Postgres.take_snapshot!(instance, snapshot, source)
+          Repo.get_by!(Snapshot, run_id: id)
+        end)
+
+      assert %Snapshot{} = Task.await(writer)
+      refute Repo.get_by(Snapshot, run_id: id)
+      operation.()
+    end)
   end
 
   test "partition cleanup waits for a concurrent retry and keeps its history" do

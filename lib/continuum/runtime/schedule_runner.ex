@@ -196,6 +196,7 @@ defmodule Continuum.Runtime.ScheduleRunner do
 
     case try_start(instance, schedule, reservation) do
       :started -> notify(instance, schedule, :started)
+      :stale -> :ok
       :ok -> recover_started(instance, schedule)
       {:error, :not_ready} -> release_unstarted(instance, schedule)
       {:collision, reason} -> give_up(instance, schedule, inspect(reason))
@@ -215,66 +216,79 @@ defmodule Continuum.Runtime.ScheduleRunner do
     error -> {:error, error}
   end
 
-  # Older runners could commit the start before marking the schedule. Never
-  # make that occurrence cancellable again. Check durable ownership inside
-  # the handoff update, even if the input cannot be decoded on this node.
+  # Older runners could commit a start before marking its schedule. Lock
+  # the claim while deciding whether to recover the start or hand it back.
+  # Conflicts stay available to a ready runner without spending an attempt.
   defp release_unstarted(instance, schedule) do
-    key = occurrence_key(schedule)
+    repo = instance.repo
+    claim = ScheduleClaim.owned(schedule)
+    owner = SQL.for_update(select(claim, [s], s.id), repo)
 
-    started =
-      from(r in Run,
-        where: r.id == ^schedule.run_id and r.idempotency_key == ^key,
-        where: r.workflow == ^schedule.workflow and r.namespace == ^schedule.namespace,
-        where: r.version_hash == ^schedule.version_hash
-      )
+    {:ok, recovered?} =
+      SQL.transaction(repo, fn ->
+        if repo.one(owner), do: handoff(repo, schedule, claim)
+      end)
 
-    # The scoped ingress reservation survives root archival and default pruning.
-    retained =
-      from(k in RunIngressKey,
-        where: k.run_id == ^schedule.run_id and k.idempotency_key == ^key,
-        where: k.workflow == ^schedule.workflow and k.namespace == ^schedule.namespace
-      )
+    if recovered?, do: notify(instance, schedule, :started)
+  end
 
-    handoff =
-      from(s in ScheduleClaim.owned(schedule),
-        where: not exists(subquery(started)) and not exists(subquery(retained))
-      )
+  defp handoff(repo, schedule, claim) do
+    if existing_start(repo, schedule) == :ok do
+      ScheduleClaim.mark_started(repo, schedule, :handoff)
+    else
+      repo.update_all(claim, set: [state: "scheduled", claimed_at: nil], inc: [attempt: -1])
 
-    case instance.repo.update_all(handoff,
-           set: [state: "scheduled", claimed_at: nil],
-           inc: [attempt: -1]
-         ) do
-      {1, _} -> :ok
-      # The same ownership guard makes recovery a no-op for a lost attempt.
-      {0, _} -> recover_started(instance, schedule, :handoff)
+      false
     end
   end
 
-  # A caller can supply a run ID. Only the occurrence's scoped ingress key and
-  # pinned workflow identify a prior successful start in the crash window.
+  # Read the root and its reservation in one view. The scoped key alone
+  # proves a start only after archival or pruning removed the root. When
+  # the run survives we can and must check its version and input too.
   defp existing_start(repo, schedule) do
     key = occurrence_key(schedule)
 
-    case repo.one(
-           from(r in Run,
-             where: r.id == ^schedule.run_id,
-             select: {r.idempotency_key, r.workflow, r.version_hash, r.namespace, r.input}
-           )
-         ) do
+    query =
+      from(s in ScheduleClaim.owned(schedule),
+        left_join: r in Run,
+        on: r.id == s.run_id,
+        left_join: k in RunIngressKey,
+        on: k.workflow == s.workflow and k.namespace == s.namespace and k.idempotency_key == ^key,
+        select:
+          {k.run_id,
+           struct(r, [:id, :idempotency_key, :workflow, :version_hash, :namespace, :input])}
+      )
+
+    case repo.one(query) do
       nil ->
+        :stale
+
+      {id, _} when not is_nil(id) and id != schedule.run_id ->
+        {:collision, :idempotency_key_collision}
+
+      {nil, nil} ->
         nil
 
-      {^key, workflow, hash, namespace, input}
-      when workflow == schedule.workflow and hash == schedule.version_hash and
-             namespace == schedule.namespace ->
-        # Equivalent maps may have different ETF encodings across nodes.
-        if input == schedule.input or
-             DurableTerm.decode!(input) === DurableTerm.decode!(schedule.input),
-           do: :ok,
-           else: {:collision, :run_id_collision}
+      {_, nil} ->
+        :ok
+
+      {_, %{idempotency_key: ^key} = root}
+      when root.workflow == schedule.workflow and root.version_hash == schedule.version_hash and
+             root.namespace == schedule.namespace ->
+        compare_inputs(root.input, schedule.input)
 
       _ ->
         {:collision, :run_id_collision}
+    end
+  end
+
+  # Equivalent maps may have different ETF encodings across nodes.
+  defp compare_inputs(input, input), do: :ok
+
+  defp compare_inputs(input, expected) do
+    with {:ok, value} <- DurableTerm.decode(input),
+         {:ok, other} <- DurableTerm.decode(expected) do
+      if value === other, do: :ok, else: {:collision, :run_id_collision}
     end
   end
 
@@ -324,8 +338,8 @@ defmodule Continuum.Runtime.ScheduleRunner do
   defp decode_attributes(attrs), do: attrs
 
   # Recover runs committed by older runners before their schedule update.
-  defp recover_started(instance, schedule, mode \\ :normal) do
-    if ScheduleClaim.mark_started(instance.repo, schedule, mode),
+  defp recover_started(instance, schedule) do
+    if ScheduleClaim.mark_started(instance.repo, schedule),
       do: notify(instance, schedule, :started)
   end
 

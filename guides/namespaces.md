@@ -42,9 +42,10 @@ and reads its result from the journal with the namespace filter applied.
 During a rolling upgrade, a node forwards a guarded cancellation directly
 only to engines that support the namespace check. If an older engine owns
 the lease, the caller receives `{:error, :owned_elsewhere}` and the owner
-picks up the pending request on its next heartbeat. Cancellation reads
-run metadata and works even when the current node cannot decode an older
-workflow's input.
+picks up the pending request on its next heartbeat. If that owner dies,
+the dispatcher prioritizes the request once the lease expires, even when
+the workflow is waiting on a future timer. It uses the new lease to cancel
+the run without loading the old workflow module or decoding its input.
 
 The host application still owns authentication and authorization; the guard
 prevents an already-authorized service path from accidentally crossing tenant

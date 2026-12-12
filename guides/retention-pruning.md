@@ -63,6 +63,14 @@ original completion cutoff before deleting anything. If a retry has created a
 new cycle, `Continuum.Pruner.execute/2` returns `{:error, :plan_changed}`.
 Generate a fresh plan to review the current chain.
 
+On PostgreSQL, execute manual retries, pruning and chain archival at
+`READ COMMITTED` (the PostgreSQL default). After acquiring a run lock,
+these operations need to see any snapshot that committed while they
+waited. A transaction with a fixed read view cannot see that snapshot.
+Execution returns `:read_committed_required` without changing the caller's
+isolation level. Start a fresh transaction at `READ COMMITTED` to retry.
+Planning and read-only replay have separate isolation rules.
+
 ## Reusing an explicit run ID
 
 A retained ingress key or activity result reserves its original UUID.
@@ -74,6 +82,16 @@ Older deployments could reuse a UUID while a key was still retained. If a
 key points at a run with a different namespace, workflow or key, duplicate
 starts, archival of the conflicting root and pruning with `:delete` report
 `:idempotency_conflict`. Verify ownership before removing any retained data.
+
+Before removing an activity result, `:delete` checks the run and its completed
+task. The module, key, sequence, result and timestamps must agree. A missing
+or unreadable task or a cached result from a previous use of the UUID stops
+the entire batch with `:idempotency_conflict`. You can still prune history
+using `:keep`, which preserves all activity results and ingress keys.
+
+When a root UUID is free but a derived child or continuation UUID remains
+reserved, Continuum chooses another deterministic UUID and records it
+atomically with the new run. Replay follows the recorded UUID.
 
 Fresh installations index activity results by run ID. On an existing
 installation, the following optional index speeds up the check at start

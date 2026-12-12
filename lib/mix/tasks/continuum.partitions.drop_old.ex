@@ -64,20 +64,22 @@ defmodule Mix.Tasks.Continuum.Partitions.DropOld do
   # A later retry cannot validate its tail until this transaction ends.
   # ONLY avoids recursively locking all of the other partitions.
   defp drop_if_expired(repo, oid, name) do
-    {:ok, dropped?} =
-      repo.transaction(fn ->
-        repo.query!("LOCK TABLE ONLY continuum_events IN ACCESS EXCLUSIVE MODE")
+    Continuum.Runtime.SQL.history_transaction(repo, fn ->
+      repo.query!("LOCK TABLE ONLY continuum_events IN ACCESS EXCLUSIVE MODE")
+      {oid, name} in partitions(repo) and drop_locked_partition(repo, name)
+    end)
+    |> case do
+      {:ok, dropped?} ->
+        dropped?
 
-        if repo.query!("SHOW transaction_isolation").rows != [["read committed"]] do
-          Mix.raise(
-            "partition cleanup requires READ COMMITTED isolation for the final eligibility check"
-          )
-        end
+      {:error, :read_committed_required} ->
+        Mix.raise(
+          "partition cleanup requires READ COMMITTED isolation for the final eligibility check"
+        )
 
-        {oid, name} in partitions(repo) and drop_locked_partition(repo, name)
-      end)
-
-    dropped?
+      {:error, reason} ->
+        Mix.raise("partition cleanup failed: #{inspect(reason)}")
+    end
   end
 
   defp drop_locked_partition(repo, name) do

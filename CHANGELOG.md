@@ -38,6 +38,14 @@
 - Reject scoped PostgreSQL replay in a caller's transaction with insufficient
   isolation. Keep SQLite UUID spelling consistent across queries and Observer,
   and register PostgreSQL engines under the database's canonical UUID.
+- Require PostgreSQL `READ COMMITTED` for manual retries, pruning and chain
+  archival so their row locks protect against concurrent snapshot writes.
+- Verify activity result ownership before pruning with `:delete`. Reused
+  root IDs can skip reserved child and continuation UUIDs on a new start.
+- Apply the same schedule recovery checks during dispatch and drain. A
+  retained start key can recover an archived root without historical code.
+- Give pending cancellations priority after lease expiry, including runs
+  waiting on future timers. Unreadable workflow inputs no longer block a batch.
 
 These fixes require no additional migration after v0.11.0.
 
