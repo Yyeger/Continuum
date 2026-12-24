@@ -1,5 +1,34 @@
 # Changelog
 
+## v0.12.0 — 2026-12-24 — Transactional signals and shared deadlines
+
+**No database migration is needed on a fully migrated v0.11.x installation.**
+Upgrade all workers before deploying workflows that use `await_any`. Keep
+the previous workflow versions available for runs already in progress.
+
+- `Continuum.Multi.signal/6` commits a validated, uniquely identified signal
+  with application writes. A rollback releases the delivery ID. Duplicates
+  share the same scope as `Continuum.signal_unique/5` across continuations.
+- `Continuum.Multi.transaction/3` wakes local workers after commit and takes
+  the SQLite writer lock up front. Ordinary repo transactions use PostgreSQL
+  notifications and the signal router's catch-up scan for delivery.
+- `await_any/2` returns the oldest matching signal as `{name, payload}` or
+  `:timeout`. One timer covers all candidates. Other messages stay queued.
+  Replay uses the recorded winner with or without a snapshot.
+- The [orders example](https://github.com/Yyeger/Continuum/tree/v0.12.0/examples/continuum_example_orders#payment-webhook) shows
+  a payment webhook, a duplicate delivery and recovery after a worker crash.
+
+
+### Verification
+
+On PostgreSQL 17 and SQLite, all 1,042 checks passed with seeds 0, 1, 42,
+100, 1000 and 99999 on OTP 29, including a separate paranoid replay run
+with seed 0. OTP 28 passed the regular suite and four failure-injection
+tests. All 23 cluster tests passed separately on OTP 28 and 29. Clean
+minimum and latest dependency resolutions passed the suite and Hex audit.
+The orders demo verified one receipt and one journaled payment after a
+worker crash and duplicate delivery.
+
 ## v0.11.1 — 2026-12-24 — Dependency security and OTP 28
 
 **No database migration is needed from a fully migrated v0.11.0 installation.**

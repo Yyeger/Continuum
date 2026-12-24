@@ -22,7 +22,14 @@ defmodule Continuum.Runtime.Journal.Postgres do
 
   require Logger
 
-  alias Continuum.Runtime.{Instance, Journal.RetryHistory, JournalError, Snapshotter, SQL}
+  alias Continuum.Runtime.{
+    Instance,
+    Journal.RetryHistory,
+    JournalError,
+    SignalWait,
+    Snapshotter,
+    SQL
+  }
 
   alias Continuum.Schema.{
     ActivityAttempt,
@@ -1977,7 +1984,6 @@ defmodule Continuum.Runtime.Journal.Postgres do
     signal_name = Atom.to_string(name)
     delivery_id = normalize_delivery_id(Keyword.get(opts, :delivery_id))
     validated = opts[:validated_run]
-    now = DateTime.utc_now()
 
     result =
       transaction(fn ->
@@ -1986,7 +1992,10 @@ defmodule Continuum.Runtime.Journal.Postgres do
         # successor; if delivery wins, the later continue migrates the signal.
         case lock_signal_delivery_tip(run_id, opts[:namespace], validated) do
           %Run{state: state} when state not in ["running", "suspended"] ->
-            repo().rollback(:run_terminal)
+            :run_terminal
+
+          :not_found ->
+            :not_found
 
           %Run{} = tip
           when is_map(validated) and
@@ -1994,6 +2003,10 @@ defmodule Continuum.Runtime.Journal.Postgres do
             {:revalidate, Map.take(tip, [:id, :start_id, :namespace, :workflow, :version_hash])}
 
           %Run{id: delivered_run_id} = run ->
+            # Compare delivery and await_any deadlines on the same clock,
+            # even if a different node holds the engine lease.
+            now = db_now()
+
             {inserted_count, _signals} =
               repo().insert_all(
                 Signal,
@@ -2048,19 +2061,21 @@ defmodule Continuum.Runtime.Journal.Postgres do
         {:error, {:revalidate_signal, successor}}
 
       {:ok, {delivered_run_id, status}} ->
-        Telemetry.execute([:continuum, :signal, :delivered], %{}, %{
-          run_id: delivered_run_id,
-          signal_name: name,
-          delivery_status: status,
-          durable?: true
-        })
+        SQL.after_commit(repo(), fn ->
+          Telemetry.execute([:continuum, :signal, :delivered], %{}, %{
+            run_id: delivered_run_id,
+            signal_name: name,
+            delivery_status: status,
+            durable?: true
+          })
+        end)
 
         {:ok, delivered_run_id, status}
 
-      {:error, :not_found} ->
+      {:ok, :not_found} ->
         {:error, :not_found}
 
-      {:error, :run_terminal} ->
+      {:ok, :run_terminal} ->
         {:error, :run_terminal}
 
       {:error, reason} ->
@@ -2082,11 +2097,11 @@ defmodule Continuum.Runtime.Journal.Postgres do
   defp lock_signal_delivery_tip(run_id, namespace, validated) do
     case repo().one(for_update(from(r in Run, where: r.id == ^run_id))) do
       nil when is_map(validated) ->
-        repo().rollback(:not_found)
+        :not_found
 
       nil ->
         case follow_continued_chain(run_id) do
-          ^run_id -> repo().rollback(:not_found)
+          ^run_id -> :not_found
           archived_tip -> lock_signal_delivery_tip(archived_tip, namespace, nil)
         end
 
@@ -2095,10 +2110,10 @@ defmodule Continuum.Runtime.Journal.Postgres do
              (is_nil(run.start_id) or run.start_id != validated.start_id or
                 run.namespace != validated.namespace or run.workflow != validated.workflow or
                 run.version_hash != validated.version_hash) ->
-        repo().rollback(:not_found)
+        :not_found
 
       %Run{namespace: current} when not is_nil(namespace) and current != namespace ->
-        repo().rollback(:not_found)
+        :not_found
 
       %Run{state: "completed"} = run ->
         case follow_continued_chain(run_id) do
@@ -2126,14 +2141,7 @@ defmodule Continuum.Runtime.Journal.Postgres do
 
         case timer_winner(run_id, timer_id) do
           {:pending, timer_event, winner_seq} ->
-            event = %{
-              type: :timer_fired,
-              timer_id: timer_id,
-              command_id: Map.get(timer_event, :command_id),
-              seq: winner_seq
-            }
-
-            winner_event = insert_event!(run_id, event)
+            winner_event = fire_pending_timer!(run_id, timer_id, timer_event, winner_seq)
             mark_timer_resolved(run_id, timer_id, lease_token)
             mark_run_wake_pending!(run_id, lease_token)
             {:ok, winner_event}
@@ -2163,6 +2171,30 @@ defmodule Continuum.Runtime.Journal.Postgres do
       {:error, reason} ->
         raise JournalError, op: :fire_timer!, reason: reason
     end
+  end
+
+  # Both the timer wheel and the engine hold the same run lock. If the
+  # engine was down, an on-time mailbox row must still beat the deadline.
+  defp fire_pending_timer!(run_id, timer_id, timer_event, seq) do
+    case timer_event do
+      %{type: :signal_awaited, name: names} when is_list(names) ->
+        case take_pending_signal(run_id, timer_event) do
+          {:ok, _payload, winner} -> winner
+          :none -> insert_timer_winner!(run_id, timer_id, timer_event, seq)
+        end
+
+      _ ->
+        insert_timer_winner!(run_id, timer_id, timer_event, seq)
+    end
+  end
+
+  defp insert_timer_winner!(run_id, timer_id, event, seq) do
+    insert_event!(run_id, %{
+      type: :timer_fired,
+      timer_id: timer_id,
+      command_id: Map.get(event, :command_id),
+      seq: seq
+    })
   end
 
   def clear_next_wakeup!(%Instance{} = instance, run_id, lease_token) do
@@ -2462,8 +2494,10 @@ defmodule Continuum.Runtime.Journal.Postgres do
       nil ->
         :none
 
-      %{type: :signal_received, name: ^await_name, payload: payload} = winner_event ->
-        {:ok, payload, winner_event}
+      %{type: :signal_received, name: name, payload: payload} = winner_event ->
+        if SignalWait.matches?(await_name, name),
+          do: {:ok, payload, winner_event},
+          else: repo().rollback({:signal_await_failed, :winner_mismatch})
 
       %{type: :timer_fired, timer_id: ^timeout_timer_id} = winner_event
       when not is_nil(timeout_timer_id) ->
@@ -2475,22 +2509,38 @@ defmodule Continuum.Runtime.Journal.Postgres do
   end
 
   defp consume_signal_or_timeout(run_id, await_event) do
-    case pending_signal(run_id, await_event.name) do
-      nil ->
+    case take_pending_signal(run_id, await_event) do
+      :none ->
         maybe_timeout_signal_await(run_id, await_event)
 
+      {:ok, _, _} = result ->
+        mark_signal_timeout_resolved(run_id, await_event)
+        result
+    end
+  end
+
+  defp take_pending_signal(run_id, await_event) do
+    case pending_signal(run_id, await_event.name) do
+      nil ->
+        :none
+
       %Signal{} = signal ->
-        {:ok, payload, winner_event} =
+        # Resolve against the supplied atoms, never intern a database value.
+        name = Enum.find(SignalWait.names(await_event.name), &(Atom.to_string(&1) == signal.name))
+        deadline = Map.get(await_event, :timeout_at)
+
+        if is_list(await_event.name) and not is_nil(deadline) and
+             DateTime.compare(signal.inserted_at, deadline) != :lt do
+          :none
+        else
           consume_signal_row!(
             run_id,
-            await_event.name,
+            name,
             signal,
             Map.get(await_event, :command_id),
             await_event.seq + 1
           )
-
-        mark_signal_timeout_resolved(run_id, await_event)
-        {:ok, payload, winner_event}
+        end
     end
   end
 
@@ -2520,14 +2570,7 @@ defmodule Continuum.Runtime.Journal.Postgres do
          %{timeout_timer_id: timer_id, timeout_at: timeout_at} = event
        ) do
     if DateTime.compare(db_now(), timeout_at) in [:gt, :eq] do
-      winner_event =
-        insert_event!(run_id, %{
-          type: :timer_fired,
-          timer_id: timer_id,
-          command_id: Map.get(event, :command_id),
-          seq: event.seq + 1
-        })
-
+      winner_event = insert_timer_winner!(run_id, timer_id, event, event.seq + 1)
       mark_timer_resolved(run_id, timer_id, nil)
       {:timeout, winner_event}
     else
@@ -2538,12 +2581,12 @@ defmodule Continuum.Runtime.Journal.Postgres do
   defp maybe_timeout_signal_await(_run_id, _event), do: :none
 
   defp pending_signal(run_id, name) do
-    signal_name = Atom.to_string(name)
+    names = Enum.map(SignalWait.names(name), &Atom.to_string/1)
 
     repo().one(
       SQL.for_update_skip_locked(
         from(s in Signal,
-          where: s.run_id == ^run_id and s.name == ^signal_name and s.delivered == false,
+          where: s.run_id == ^run_id and s.name in ^names and s.delivered == false,
           order_by: [asc: s.inserted_at, asc: s.id],
           limit: 1
         ),

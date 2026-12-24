@@ -121,20 +121,27 @@ defmodule Continuum.SignalContract do
   def check_literal_awaits!(ast, contracts, env) do
     Macro.prewalk(ast, fn
       {:await, meta, [{:signal, _signal_meta, [name | _rest]}]} = node when is_atom(name) ->
-        unless Map.has_key?(contracts, name) do
-          raise CompileError,
-            file: env.file,
-            line: meta[:line] || env.line,
-            description:
-              "undeclared signal #{inspect(name)} in #{inspect(env.module)}; " <>
-                "declare it with `use Continuum.Workflow, signals: [...]`"
-        end
+        check_name!(name, contracts, env, meta)
+        node
 
+      {:await_any, meta, [names | _rest]} = node when is_list(names) ->
+        Enum.each(names, &check_name!(&1, contracts, env, meta))
         node
 
       node ->
         node
     end)
+  end
+
+  defp check_name!(name, contracts, env, meta) do
+    if is_atom(name) and not Map.has_key?(contracts, name) do
+      raise CompileError,
+        file: env.file,
+        line: meta[:line] || env.line,
+        description:
+          "undeclared signal #{inspect(name)} in #{inspect(env.module)}; " <>
+            "declare it with `use Continuum.Workflow, signals: [...]`"
+    end
   end
 
   defp normalize_validator!(_name, validator) when validator in @builtins, do: validator

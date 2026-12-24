@@ -135,6 +135,7 @@ jobs:
       - run: mix run scripts/smoke_test.exs
       - run: mix continuum.doctor --named --repo ContinuumExampleOrders.Repo
       - run: mix run scripts/recovery_demo.exs
+      - run: mix run scripts/webhook_demo.exs
 
   downstream-consumer:
     runs-on: ubuntu-latest

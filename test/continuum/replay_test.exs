@@ -21,6 +21,8 @@ defmodule Continuum.ReplayTest do
     instance = Continuum.Runtime.Instance.default()
 
     for call <- [
+          {Continuum.Multi, :signal, [Ecto.Multi.new(), :notify, "id", :paid, 1, opts]},
+          {Continuum.Multi, :transaction, [Ecto.Multi.new(), :unregistered]},
           {Continuum, :children, [[name: :unregistered]]},
           {Continuum, :start, [LegacyCaller, nil, opts]},
           {Continuum, :cancel, ["id", opts]},

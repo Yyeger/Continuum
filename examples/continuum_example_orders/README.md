@@ -68,6 +68,28 @@ check both decisions, a subscription and namespace isolation. It is safe to
 repeat against the same database. Override `PGPORT`, `PGDATABASE`, `PGUSER`
 and `PGPASSWORD` to use another local PostgreSQL instance.
 
+## Payment webhook
+
+Run the following command after migrating the example database. Stop any
+other instance of the example app first so the script owns the engine.
+
+```bash
+PHX_SERVER=false mix run scripts/webhook_demo.exs
+```
+
+[PaymentFlow](lib/continuum_example_orders/payment_flow.ex) waits for
+payment, cancellation or failure with one 15-minute deadline.
+[PaymentWebhook.accept/3](lib/continuum_example_orders/payment_webhook.ex)
+takes a verified event and a trusted run ID. It commits the receipt and
+the `:paid` signal together. The demo simulates the provider locally.
+
+The script pauses the workflow, delivers payment and kills the engine
+after commit. It replays the webhook, rejects a conflicting amount and
+expires the lease so the dispatcher can recover immediately. It checks
+that exactly one receipt and one payment result exist, then retries once
+more after completion. The new `payment_receipts` table belongs only to
+this example application.
+
 ## Scheduled payment and crash recovery
 
 After migrating the local example database, stop any other instance of the

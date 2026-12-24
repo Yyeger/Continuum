@@ -182,7 +182,7 @@ defmodule Continuum.Runtime.SignalRouter do
     # not the (possibly dead) chain root the caller addressed.
     case journal.deliver_signal!(instance, run_id, name, payload, opts) do
       {:ok, delivered_run_id, :delivered} ->
-        route(instance, delivered_run_id)
+        SQL.after_commit(instance.repo, fn -> route(instance, delivered_run_id) end)
         {:ok, :delivered}
 
       {:ok, _delivered_run_id, :duplicate} ->

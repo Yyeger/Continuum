@@ -19,13 +19,14 @@ defmodule Continuum.Runtime.Effect do
   deterministic primitives (`Continuum.now/0`, `Continuum.uuid4/0`, etc.).
   """
 
-  alias Continuum.{Runtime.Context, Runtime.SQL, Telemetry}
+  alias Continuum.{Runtime.Context, Runtime.SignalWait, Runtime.SQL, Telemetry}
   import Continuum.Runtime.Journal, only: [is_durable_journal: 1]
   require Logger
 
   @type effect ::
           {:activity, {module(), atom(), list()}, keyword()}
           | {:await_signal, atom(), keyword()}
+          | {:await_any, [atom()], keyword()}
           | {:timer, pos_integer()}
           | {:workflow_log, Logger.level(), binary(), keyword()}
           | {:side_effect, atom()}
@@ -155,6 +156,19 @@ defmodule Continuum.Runtime.Effect do
   def run({:workflow_log, level, message, metadata} = effect, {:command, command_base}) do
     validate_log!(level, message, metadata)
     advance(effect, fn -> :ok end, fn _ctx -> command_base end)
+  end
+
+  def run({:await_any, names, opts} = effect, {:command, command_base}) do
+    ctx = fetch_context!(effect)
+    SignalWait.validate_any!(names, opts, ctx.workflow_module)
+    # Bind dynamic candidates and timeout to the replay and snapshot identity.
+    command = put_elem(command_base, 4, hash_term({names, opts}))
+    wait = {:await_signal, names, opts}
+    advance(wait, fn -> compute_live(wait) end, fn _ctx -> command end)
+  end
+
+  def run({:await_signal, names, _opts}, _command) when is_list(names) do
+    raise ArgumentError, "use await_any to wait for multiple signal names"
   end
 
   def run(effect, {:command, command_base}) do
@@ -976,6 +990,12 @@ defmodule Continuum.Runtime.Effect do
     suspend!({:timer_pending, timer_id})
   end
 
+  # A single signal_received event cannot represent the alternatives.
+  defp live_tail!(ctx, {:await_signal, names, opts}, _live_compute, command_id)
+       when is_list(names) do
+    schedule_signal_await!(ctx, names, opts, command_id)
+  end
+
   defp live_tail!(
          %{journal: journal} = ctx,
          {:await_signal, name, opts},
@@ -1155,7 +1175,7 @@ defmodule Continuum.Runtime.Effect do
         command_id: command_id,
         seq: ctx.cursor
       }
-      |> Map.merge(signal_timeout(opts))
+      |> Map.merge(signal_timeout(ctx, name, opts))
 
     :ok =
       ctx.journal.schedule_signal_await!(
@@ -1180,20 +1200,22 @@ defmodule Continuum.Runtime.Effect do
       {:ok, payload, winner_event} ->
         Context.put(
           ctx
+          |> Context.append_history(event)
           |> Context.append_history(winner_event)
           |> Map.put(:cursor, ctx.cursor + 2)
         )
 
         Telemetry.execute([:continuum, :signal, :received], %{}, %{
           run_id: ctx.run_id,
-          signal_name: name
+          signal_name: winner_event.name
         })
 
-        payload
+        SignalWait.result(name, winner_event.name, payload)
 
       {:timeout, winner_event} ->
         Context.put(
           ctx
+          |> Context.append_history(event)
           |> Context.append_history(winner_event)
           |> Map.put(:cursor, ctx.cursor + 2)
         )
@@ -2080,7 +2102,7 @@ defmodule Continuum.Runtime.Effect do
          {:await_signal, lname, _opts},
          _command_id
        )
-       when ename == lname,
+       when ename == lname and not is_list(lname),
        do: {:ok, payload}
 
   defp match_event(
@@ -2092,18 +2114,19 @@ defmodule Continuum.Runtime.Effect do
     timeout_timer_id = Map.get(event, :timeout_timer_id)
 
     case history_event(ctx, ctx.cursor + 1) do
-      %{type: :signal_received, name: ^name, payload: payload} = event ->
-        if command_matches?(event, command_id), do: {:ok, payload, 2}, else: :mismatch
+      %{type: :signal_received, name: winner, payload: payload} = event ->
+        if SignalWait.matches?(name, winner) and command_matches?(event, command_id),
+          do: {:ok, SignalWait.result(name, winner, payload), 2},
+          else: :mismatch
 
       %{type: :timer_fired, timer_id: ^timeout_timer_id} = event
       when not is_nil(timeout_timer_id) ->
         if command_matches?(event, command_id), do: {:ok, :timeout, 2}, else: :mismatch
 
-      # A pending await can only be resolved against the durable signal
-      # mailbox. Replaying the same history offline (golden histories,
-      # `Continuum.Test.replay/4`) must suspend instead of reaching for
-      # Postgres the context never configured.
-      nil when not is_durable_journal(ctx.journal) ->
+      # Offline replay must never read a live mailbox.
+      nil
+      when not is_durable_journal(ctx.journal) and
+             not (is_list(name) and ctx.journal == Continuum.Runtime.Journal.InMemory) ->
         :pending
 
       nil ->
@@ -2113,13 +2136,13 @@ defmodule Continuum.Runtime.Effect do
                event,
                ctx.lease_token
              ) do
-          {:ok, payload, _winner_event} ->
+          {:ok, payload, winner} ->
             Telemetry.execute([:continuum, :signal, :received], %{}, %{
               run_id: ctx.run_id,
-              signal_name: name
+              signal_name: winner.name
             })
 
-            {:ok, payload, 2}
+            {:ok, SignalWait.result(name, winner.name, payload), 2}
 
           {:timeout, _winner_event} ->
             {:ok, :timeout, 2}
@@ -2350,6 +2373,15 @@ defmodule Continuum.Runtime.Effect do
       end
   end
 
+  defp snapshot_step_matches?(step, {:await_signal, names, opts} = effect) when is_list(names) do
+    shape_matches?(step, effect) and step.advance_by == 2 and
+      case Map.get(step, :result) do
+        {name, _payload} -> name in names
+        :timeout -> Keyword.has_key?(opts, :timeout)
+        _ -> false
+      end
+  end
+
   defp snapshot_step_matches?(step, effect), do: shape_matches?(step, effect)
 
   defp shape_matches?(step, effect) do
@@ -2434,13 +2466,19 @@ defmodule Continuum.Runtime.Effect do
     )
   end
 
-  defp signal_timeout(opts) do
+  defp signal_clock(%{journal: journal, instance: instance}, names)
+       when is_list(names) and is_durable_journal(journal),
+       do: SQL.now(instance.repo)
+
+  defp signal_clock(_ctx, _name), do: DateTime.utc_now()
+
+  defp signal_timeout(ctx, name, opts) do
     case Keyword.fetch(opts, :timeout) do
       {:ok, timeout} ->
         ms = duration_to_ms(timeout)
 
         fires_at =
-          DateTime.utc_now()
+          signal_clock(ctx, name)
           |> SQL.add_utc(ms, :millisecond)
           |> DateTime.truncate(:microsecond)
 

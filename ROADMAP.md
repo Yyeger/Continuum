@@ -1,18 +1,20 @@
 # Continuum roadmap
 
-The current package version is **0.11.1**. See [mix.exs](mix.exs) and
+The current package version is **0.12.0**. See [mix.exs](mix.exs) and
 the [changelog](CHANGELOG.md) for release notes and verification.
 
-## v0.11.1 — Dependency security and compatibility
+## v0.12.0 — Webhooks and workflow signals
 
-- Require Postgrex 0.23.1 or a later 0.23 patch. Raise the minimum versions
-  of LiveView and Plug when installed. Audit the library, the orders example
-  and clean resolutions of both the minimum and latest supported dependencies.
-- Test OTP 28 alongside OTP 27 and 29. Cover a slow activity, a competing
-  worker and replay after restart on PostgreSQL
-  ([issue #5](https://github.com/Yyeger/Continuum/issues/5)). Postgrex
-  0.22.4 is excluded because of a [security advisory](https://osv.dev/vulnerability/EEF-CVE-2026-139965).
-- Keep the v0.11.0 schema, journal format and workflow API unchanged.
+- [Transactional delivery](guides/idempotent-ingress.md#transactional-signals)
+  saves an application write, a mailbox entry and its delivery ID in one
+  transaction. A rollback frees the ID. `Continuum.Multi.transaction/3`
+  wakes a local worker after commit.
+- [Waiting for several signals](guides/signal-contracts.md#waiting-for-several-signals)
+  uses `await_any/2` and one deadline. Replay and snapshots return the recorded
+  winner. Other messages stay queued.
+- The [orders example](examples/continuum_example_orders/README.md) exercises
+  payment delivery, duplicate handling and worker recovery. PostgreSQL and
+  SQLite tests cover rollback, concurrent retries and `continue_as_new`.
 
 ## Examples, benchmarks and adoption
 
@@ -29,9 +31,7 @@ the [changelog](CHANGELOG.md) for release notes and verification.
 4. Publish reproducible [benchmarks](bench/) for 100,000 suspended workflows,
    concurrent activities, long histories and recovery after node failure.
    Include hardware, database settings, latency and throughput with results.
-5. Extend the [orders example](examples/continuum_example_orders/README.md)
-   with a payment webhook, duplicate delivery and recovery after a crash.
-   Explore an isolated interactive demo and a Jido example after collecting
+5. Explore an isolated interactive demo and a Jido example after collecting
    feedback from users trying the first integration.
 
 ## Proposed releases
@@ -39,28 +39,7 @@ the [changelog](CHANGELOG.md) for release notes and verification.
 Prioritize reliable incoming events and safe deployments. Use feedback from
 the integration examples to refine the scope. Release numbers and API names
 below are proposals. See the [implemented milestones](#release-milestones)
-for features available through v0.11.0.
-
-### v0.12.0 — Webhooks and workflow signals
-
-A payment webhook arrives while an order is waiting for payment. The app
-needs to save the payment and notify the workflow, even if it crashes just
-after the database commits or the provider sends the event twice.
-
-1. **Transactional signals.** Add `Continuum.Multi.signal` alongside
-   [enqueue and scheduling](lib/continuum/multi.ex). Write the signal and
-   the application changes in one `Ecto.Multi` on the same repo. Wake the
-   workflow only after commit. A rollback must also release the delivery ID
-   so the provider can retry.
-2. **Wait for multiple signals.** Let `await_any` wait for payment, a
-   cancellation request or a payment failure with one shared deadline.
-   Record the winning signal or timeout once, leave other signals queued
-   and reproduce the same outcome during replay, with or without a snapshot.
-
-Verify rollback, a crash immediately after commit, concurrent deliveries
-and retries across `continue_as_new` on PostgreSQL and SQLite. Preserve
-[signal validation](guides/signal-contracts.md), namespace checks and
-[delivery guarantees](guides/idempotent-ingress.md#unique-signals).
+for earlier releases.
 
 ### v0.13.0 — Keeping workflows running across deployments
 
@@ -268,6 +247,17 @@ Callers can ask whether an order is waiting for fraud review with
 use the pinned workflow version and bound replay work. They give the same
 answer with or without a snapshot and cannot schedule effects or mutate
 history. See [issue #2](https://github.com/Yyeger/Continuum/issues/2).
+
+### v0.11.1 (implemented) — Dependency security and compatibility
+
+- Require Postgrex 0.23.1 or a later 0.23 patch. Raise the minimum versions
+  of LiveView and Plug when installed. Audit the library, the orders example
+  and clean resolutions of both the minimum and latest supported dependencies.
+- Test OTP 28 alongside OTP 27 and 29. Cover a slow activity, a competing
+  worker and replay after restart on PostgreSQL
+  ([issue #5](https://github.com/Yyeger/Continuum/issues/5)). Postgrex
+  0.22.4 is excluded because of a [security advisory](https://osv.dev/vulnerability/EEF-CVE-2026-139965).
+- Keep the v0.11.0 schema, journal format and workflow API unchanged.
 
 ### v0.11.0 (implemented) — Cron schedules and workflow recovery
 

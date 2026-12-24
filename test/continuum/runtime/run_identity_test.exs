@@ -242,7 +242,13 @@ defmodule Continuum.Runtime.RunIdentityTest do
 
   defp prune(repo, id) do
     past = DateTime.add(DateTime.utc_now(), -1, :day)
-    repo.update_all(from(r in Run, where: r.id == ^id), set: [retention_until: past])
+    assert %DateTime{} = repo.get!(Run, id).completed_at
+    # The pruning cutoff uses the database clock. Age both timestamps so
+    # sub-second skew against the worker clock cannot hide the fixture.
+    repo.update_all(from(r in Run, where: r.id == ^id),
+      set: [retention_until: past, completed_at: past]
+    )
+
     assert {:ok, %{run_ids: [^id]} = plan} = Pruner.plan(repo: repo)
     assert {:ok, %{deleted_run_count: 1}} = Pruner.execute(plan, repo: repo)
   end

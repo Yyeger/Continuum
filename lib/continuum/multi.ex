@@ -1,6 +1,6 @@
 defmodule Continuum.Multi do
   @moduledoc """
-  Atomically enqueue workflows alongside application changes in `Ecto.Multi`.
+  Atomically enqueue workflows or deliver signals alongside application changes in `Ecto.Multi`.
 
   The transaction's repo must be the selected Continuum instance's repo, and
   the instance must use a durable journal (PostgreSQL or SQLite).
@@ -69,6 +69,71 @@ defmodule Continuum.Multi do
         )
       end
     end)
+  end
+
+  @doc """
+  Adds a uniquely identified signal to a running workflow's mailbox.
+
+  The named change is `:delivered` or `:duplicate`. Supply a `:delivery_id`
+  with the same scope and validation as `Continuum.signal_unique/5`. The
+  run ID, payload and options can each be a function of earlier changes.
+  The signal name is an atom. Options also accept `:instance` and `:namespace`.
+
+      Ecto.Multi.new()
+      |> Ecto.Multi.insert(:payment, changeset)
+      |> Continuum.Multi.signal(:notify, run_id, :paid,
+        fn %{payment: payment} -> payment.id end, delivery_id: event_id)
+      |> Continuum.Multi.transaction(Repo)
+
+  A later failure rolls back the signal and its delivery ID. Duplicates
+  still run other Multi operations. Use a unique key on application writes
+  as well. A missing, mismatched or terminal target fails the Multi.
+  """
+  @doc since: "0.12.0"
+  @spec signal(
+          Ecto.Multi.t(),
+          Ecto.Multi.name(),
+          binary() | function(),
+          atom(),
+          term(),
+          keyword() | function()
+        ) :: Ecto.Multi.t()
+  def signal(multi, key, run_id, name, payload, opts) when is_atom(name) do
+    Continuum.Runtime.Context.reject_read_only!(:signal)
+
+    Ecto.Multi.run(multi, key, fn repo, changes ->
+      Continuum.Runtime.Context.reject_read_only!(:signal)
+      opts = opts |> resolve(changes) |> Keyword.validate!([:instance, :namespace, :delivery_id])
+      instance = Instance.lookup(Keyword.get(opts, :instance, Continuum))
+
+      with :ok <- validate_instance(repo, instance) do
+        Continuum.signal_unique(
+          resolve(run_id, changes),
+          name,
+          resolve(payload, changes),
+          opts[:delivery_id],
+          Keyword.put(opts, :instance, instance)
+        )
+      end
+    end)
+  end
+
+  @doc """
+  Runs a Multi and wakes local workflows after a successful outer commit.
+
+  Accepts repo transaction options and returns the usual Ecto Multi result.
+  SQLite defaults to `mode: :immediate`. Use this as the outer transaction for
+  prompt local delivery. When the application owns the outer transaction
+  (including a plain `Repo.transaction(multi)`), PostgreSQL notifies listeners
+  on commit and the signal router's catch-up scan recovers committed mail on
+  either database. Keep that router enabled.
+  """
+  @doc since: "0.12.0"
+  @spec transaction(Ecto.Multi.t(), module(), keyword()) ::
+          {:ok, map()} | {:error, Ecto.Multi.name(), term(), map()}
+  def transaction(%Ecto.Multi{} = multi, repo, opts \\ []) do
+    Continuum.Runtime.Context.reject_read_only!(:transaction)
+    Continuum.Runtime.SQL.transaction(repo, multi, opts)
   end
 
   @doc """

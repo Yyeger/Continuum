@@ -35,3 +35,39 @@ therefore tolerate repeated calls.
 Workflows that omit `:signals` retain the open signal behavior used by earlier
 Continuum releases. Observer reads the exact contract from the run's journaled
 workflow version and presents declared names in its signal form.
+
+## Waiting for several signals
+
+```elixir
+defmodule MyApp.PaymentFlow do
+  use Continuum.Workflow, signals: [paid: :integer, cancelled: :atom, failed: :binary]
+
+  def run(_order) do
+    case await_any([:paid, :cancelled, :failed], timeout: minutes(15)) do
+      {:paid, cents} -> {:ship, cents}
+      {:cancelled, reason} -> {:cancel, reason}
+      {:failed, code} -> {:payment_error, code}
+      :timeout -> :expire
+    end
+  end
+end
+```
+
+Pass a nonempty list of distinct atoms. The compiler checks literal names
+against declared contracts. Dynamic lists are checked when the workflow
+reaches the wait. Omit `:timeout` to wait indefinitely, or supply a
+nonnegative millisecond duration. A zero timeout checks for queued messages.
+
+The oldest matching message wins, ordered by insertion timestamp and then
+mailbox row ID on durable journals. PostgreSQL uses the database clock for both
+the deadline and the delivery timestamp. A timed wait only accepts rows timestamped
+before the recorded deadline. A timely message can therefore win even if
+the worker restarts after the deadline. Other messages, including later
+arrivals, remain available for subsequent waits.
+
+The journal stores one `signal_awaited` event with the candidate list and
+at most one timer. The next event records either the winning signal or the
+timer firing. Replay uses that pair or its snapshot, without reading the
+mailbox. Changing the candidate list or timeout changes replay identity.
+Deploy the new runtime to every worker before using this effect and retain
+old [workflow versions](workflow-versioning.md) for existing runs.

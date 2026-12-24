@@ -723,6 +723,13 @@ defmodule Continuum.Runtime.Engine do
 
   @impl true
   def handle_info(
+        :continuum_signal_timeout,
+        %{journal: Continuum.Runtime.Journal.InMemory} = state
+      ) do
+    {:noreply, state, {:continue, :run}}
+  end
+
+  def handle_info(
         {:continuum_lease_lost, run_id, token},
         %{run_id: run_id, lease_token: token} = state
       ) do

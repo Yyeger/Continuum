@@ -177,7 +177,8 @@ defmodule Continuum.Snapshot do
     one_step(event, :activity, activity_shape(mfa), {:error, error})
   end
 
-  defp step_from(%{type: :signal_received, name: name, payload: payload} = event, _rest) do
+  defp step_from(%{type: :signal_received, name: name, payload: payload} = event, _rest)
+       when not is_list(name) do
     one_step(event, :await_signal, name, payload)
   end
 
@@ -294,11 +295,13 @@ defmodule Continuum.Snapshot do
     with {:ok, next} <- next_event(event, rest),
          :ok <- same_command?(event, next) do
       cond do
-        next.type == :signal_received and next.name == event.name ->
-          paired_step(event, next, :await_signal, event.name, next.payload)
+        next.type == :signal_received and
+            Continuum.Runtime.SignalWait.matches?(event.name, next.name) ->
+          result = Continuum.Runtime.SignalWait.result(event.name, next.name, next.payload)
+          paired_step(event, next, :await_signal, event.name, result)
 
-        next.type == :timer_fired and
-            Map.get(event, :timeout_timer_id) == Map.get(next, :timer_id) ->
+        next.type == :timer_fired and not is_nil(Map.get(event, :timeout_timer_id)) and
+            event.timeout_timer_id == Map.get(next, :timer_id) ->
           paired_step(event, next, :await_signal, event.name, :timeout)
 
         true ->

@@ -54,8 +54,9 @@ defmodule Continuum.Runtime.SQL do
   Callbacks registered with `after_commit/1` run once the outermost
   transaction commits and are dropped when it rolls back.
   """
-  @spec transaction(module(), (-> term()), keyword()) :: {:ok, term()} | {:error, term()}
-  def transaction(repo, fun, opts \\ []) when is_function(fun, 0) do
+  @spec transaction(module(), (-> term()) | Ecto.Multi.t(), keyword()) ::
+          {:ok, term()} | {:error, term()} | {:error, Ecto.Multi.name(), term(), map()}
+  def transaction(repo, fun, opts \\ []) when is_function(fun, 0) or is_struct(fun, Ecto.Multi) do
     if repo.in_transaction?() do
       repo.transaction(fun, opts)
     else
@@ -82,16 +83,17 @@ defmodule Continuum.Runtime.SQL do
   end
 
   defp outer_transaction(repo, fun, opts) do
-    previous = Process.put(@after_commit_key, [])
+    previous = Process.put(@after_commit_key, {repo, []})
 
     try do
       result = repo.transaction(fun, transaction_opts(repo, opts))
-      callbacks = Process.get(@after_commit_key, [])
+      {^repo, callbacks} = Process.get(@after_commit_key)
       restore_after_commit(previous)
 
       case result do
         {:ok, _value} -> Enum.each(Enum.reverse(callbacks), & &1.())
         {:error, _reason} -> :ok
+        {:error, _operation, _reason, _changes} -> :ok
       end
 
       result
@@ -127,9 +129,20 @@ defmodule Continuum.Runtime.SQL do
         fun.()
         :ok
 
-      callbacks ->
-        Process.put(@after_commit_key, [fun | callbacks])
+      {repo, callbacks} ->
+        Process.put(@after_commit_key, {repo, [fun | callbacks]})
         :ok
+    end
+  end
+
+  # Plain Repo transactions have no Ecto post-commit hook. Never wake on
+  # speculative writes. PostgreSQL NOTIFY and the mailbox scan cover them.
+  @doc false
+  def after_commit(repo, fun) do
+    cond do
+      not repo.in_transaction?() -> fun.()
+      match?({^repo, _}, Process.get(@after_commit_key)) -> after_commit(fun)
+      true -> :ok
     end
   end
 
@@ -164,7 +177,9 @@ defmodule Continuum.Runtime.SQL do
         utc_now()
 
       :postgres ->
-        {:ok, %{rows: [[now]]}} = repo.query("SELECT clock_timestamp()")
+        # Propagate the original connection/database error so the engine
+        # can distinguish a journal outage from a workflow failure.
+        %{rows: [[now]]} = repo.query!("SELECT clock_timestamp()")
         now
     end
   end

@@ -152,6 +152,14 @@ defmodule Continuum.MultiTest do
         ] do
       multi = Continuum.Multi.enqueue(Ecto.Multi.new(), :workflow, Flow, 1, instance: instance)
       assert {:error, :workflow, ^reason, %{}} = Repo.transaction(multi)
+
+      signal =
+        Continuum.Multi.signal(Ecto.Multi.new(), :notify, Ecto.UUID.generate(), :paid, 10,
+          instance: instance,
+          delivery_id: "event"
+        )
+
+      assert {:error, :notify, ^reason, %{}} = Repo.transaction(signal)
     end
 
     assert Repo.aggregate(Run, :count) == 0

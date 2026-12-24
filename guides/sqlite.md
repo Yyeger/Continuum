@@ -36,7 +36,7 @@ Add the adapter next to Continuum:
 ```elixir
 def deps do
   [
-    {:continuum, "~> 0.11.1"},
+    {:continuum, "~> 0.12.0"},
     {:ecto_sqlite3, "~> 0.25"}
   ]
 end
@@ -114,7 +114,7 @@ same tables and partial indexes, a single `continuum_events` table, and a
 For an existing SQLite installation missing the calendar or identity columns, follow the
 [schema upgrade](schedules.md#upgrade-an-existing-installation)
 before starting the updated runtime. A fully migrated v0.11.0 database
-needs no migration for v0.11.1.
+needs no migration for v0.12.0.
 
 ## How the runtime adapts
 

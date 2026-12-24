@@ -36,8 +36,9 @@ dependency, no polyglot SDK. It lives in your application's supervision tree
 and uses the database you already run — including SQLite, for applications
 that run on a single node.
 
-**Upgrading to v0.11.1?** Update your dependency requirements. A database
-fully migrated to v0.11.0 needs no further [schema changes](#database-upgrade).
+**Upgrading to v0.12.0?** Update your dependency requirements. A database
+fully migrated to v0.11.x needs no further [schema changes](#database-upgrade).
+Upgrade all workers before deploying workflows that use `await_any`.
 
 ## See it happen
 
@@ -239,7 +240,7 @@ Add Continuum and a Postgres driver to your dependencies:
 ```elixir
 def deps do
   [
-    {:continuum, "~> 0.11.1"},
+    {:continuum, "~> 0.12.0"},
     {:postgrex, "~> 0.23.1"}
   ]
 end
@@ -355,6 +356,10 @@ for older databases, partially applied upgrades and rollback instructions.
 - **Durable timers and signals.** PostgreSQL uses `LISTEN` and `NOTIFY`
   for wakeups. SQLite wakes local engines after commit. Both journals
   record which side won a signal/timeout race.
+- **Payment webhooks.** [Save a payment and deliver its signal](guides/idempotent-ingress.md#transactional-signals)
+  in one transaction. Use [`await_any`](guides/signal-contracts.md#waiting-for-several-signals)
+  to wait for payment, failure or cancellation with a single deadline.
+  Try the [orders demo](https://github.com/Yyeger/Continuum/tree/v0.12.0/examples/continuum_example_orders#payment-webhook).
 - **Crash survival.** Kill the engine pid mid-flight; the dispatcher re-leases
   the run and replay completes from the journaled history. Boot-time recovery
   rescues orphaned runs, tasks, and timers without stealing live remote leases.
@@ -528,7 +533,7 @@ cover earlier releases.
 
 ## Status
 
-Continuum is **v0.11.1 (pre-1.0)**. The durable engine, determinism enforcement,
+Continuum is **v0.12.0 (pre-1.0)**. The durable engine, determinism enforcement,
 workflow composition, observability, and clustering surface are implemented and
 covered by tests, including crash-resume, lease-fencing races, and
 property-based replay. APIs may still change before 1.0 — pin to a specific

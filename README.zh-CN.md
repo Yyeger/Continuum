@@ -14,7 +14,7 @@
 接着执行发货。如果支付平台已扣款，而本地还没来得及提交结果，活动就可能重试。
 请向支付平台传递相同的[幂等键](./guides/idempotency.md)，避免重复扣款。
 
-**准备升级到 v0.11.1？** 请更新依赖版本。已完成 v0.11.0 全部迁移的数据库无需再做[数据库迁移](#数据库升级)。
+**准备升级到 v0.12.0？** 请更新依赖版本。已完成 v0.11.x 全部迁移的数据库无需再做[数据库迁移](#数据库升级)。使用 `await_any` 前，请先升级所有工作节点。
 
 ## 为什么选择 Continuum
 
@@ -87,7 +87,7 @@ Continuum 支持 Elixir 1.19 和 1.20。若已有 Continuum 数据表，请参�
 ```elixir
 def deps do
   [
-    {:continuum, "~> 0.11.1"},
+    {:continuum, "~> 0.12.0"},
     {:postgrex, "~> 0.23.1"}
   ]
 end
@@ -182,6 +182,9 @@ mix continuum.doctor --repo MyApp.Repo
   续租不会重置心跳期限，活动的总超时时间仍然有效。
 - **信号与定时器。** `await signal(name, timeout: ms)` 会记录信号和超时的先后顺序。
   `Continuum.await/3` 会跟随后继运行。即使原来的 ID 被复用，等待方也不会收到新工作流的结果。
+- **支付回调。** 通过 [`Continuum.Multi.signal/6`](./guides/idempotent-ingress.md#transactional-signals)
+  在同一事务中保存支付记录并发送信号。[`await_any/2`](./guides/signal-contracts.md#waiting-for-several-signals)
+  可以在同一个截止时间前等待支付成功、取消或失败。其他信号保留在队列中。
 
 ### 工作流组合
 
@@ -317,7 +320,7 @@ mix continuum.demo --observer
 
 ## 状态
 
-Continuum 当前为 **v0.11.1（1.0 之前）**。API 仍可能调整，建议生产环境固定使用已验证的版本。
+Continuum 当前为 **v0.12.0（1.0 之前）**。API 仍可能调整，建议生产环境固定使用已验证的版本。
 发布历史和测试结果见 [更新日志](./CHANGELOG.md)。
 
 ## 开发

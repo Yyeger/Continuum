@@ -179,6 +179,27 @@ defmodule Continuum.Workflow do
   end
 
   @doc """
+  Wait for the oldest matching signal and return {name, payload}, or :timeout.
+
+      await_any([:paid, :cancelled, :failed], timeout: minutes(10))
+
+  Supply a nonempty list of distinct signal atoms. The optional timeout
+  in milliseconds is shared by all candidates. Other signals stay queued.
+  Replay returns the recorded outcome without consulting the mailbox.
+  """
+  @doc since: "0.12.0"
+  defmacro await_any(names, opts \\ []) do
+    command = command_base(__CALLER__, :await_any, :signals)
+
+    quote do
+      Continuum.Runtime.Effect.run(
+        {:await_any, unquote(names), unquote(opts)},
+        {:command, unquote(Macro.escape(command))}
+      )
+    end
+  end
+
+  @doc """
   Macro: wait for an external signal, optionally with a timeout.
 
       await signal(:approved)
@@ -451,6 +472,8 @@ defmodule Continuum.Workflow do
           activity_all: 1,
           activity_map: 3,
           await: 1,
+          await_any: 1,
+          await_any: 2,
           timer: 1,
           compensate: 1,
           compensate_all: 0,

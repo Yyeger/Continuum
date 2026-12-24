@@ -85,8 +85,11 @@ defmodule Continuum.PrunerTest do
 
     assert {:ok, %{result: :ok}} = Continuum.Test.drive(run_id)
 
+    assert %DateTime{} = Repo.get!(Run, run_id).completed_at
+    past = DateTime.add(DateTime.utc_now(), -1, :day)
+
     Repo.update_all(from(r in Run, where: r.id == ^run_id),
-      set: [retention_until: DateTime.add(DateTime.utc_now(), -1, :day)]
+      set: [completed_at: past, retention_until: past]
     )
 
     assert {:ok, plan} =

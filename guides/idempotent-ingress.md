@@ -75,3 +75,48 @@ Pass the message or request ID supplied by the transport:
 `status` is `:delivered` or `:duplicate`. Delivery IDs are scoped to the
 logical workflow chain and signal name, so the same signal remains idempotent
 when the workflow has continued as new, even after its predecessor is archived.
+
+## Transactional signals
+
+Use `Continuum.Multi.signal/6` when the application must save a record and
+deliver a signal together. For example, an approval endpoint can persist
+the decision and resume the waiting workflow in one database transaction.
+
+```elixir
+Ecto.Multi.new()
+|> Ecto.Multi.insert(:approval, approval_changeset)
+|> Continuum.Multi.signal(
+  :notify,
+  fn %{approval: row} -> row.run_id end,
+  :approved,
+  fn %{approval: row} -> %{reviewer: row.reviewer_id} end,
+  namespace: "reviews",
+  delivery_id: request_id
+)
+|> Continuum.Multi.transaction(MyApp.Repo)
+```
+
+The Multi must run on the selected instance's durable repo. Supply
+`:instance` for named instances. The run ID, payload and options can be
+computed from earlier changes. The same delivery ID rules, namespace checks
+and [signal contracts](signal-contracts.md) apply as for `signal_unique/5`.
+A later failure rolls back the application write, signal and delivery ID.
+A missing or terminal run fails the operation. This API targets existing runs.
+
+On success the `:notify` change is `:delivered` or `:duplicate`. Delivery
+means the mailbox accepted the message. The workflow can still be offline.
+A duplicate does not suppress other Multi operations. Give the business
+record its own unique key. To acknowledge retries after the workflow has
+finished, check the committed record and reject conflicting payloads, as
+in the [orders example](https://github.com/Yyeger/Continuum/tree/v0.12.0/examples/continuum_example_orders).
+
+Use `Continuum.Multi.transaction/3` as the outer transaction for an immediate
+local wake after commit. If the caller crashes after commit, the mailbox and
+wake marker are already durable. A plain `Repo.transaction(multi)` also
+commits atomically. Ecto does not provide a post-commit hook in that case.
+PostgreSQL sends its notification at commit. Both databases use the
+signal router's periodic catch-up scan to wake registered engines, which
+can add a polling interval on SQLite. Keep the router and dispatcher running.
+Keep PostgreSQL listening enabled for plain repo transactions.
+On SQLite use `mode: :immediate` when calling the repo directly. The
+Continuum wrapper selects it by default.

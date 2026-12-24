@@ -450,7 +450,22 @@ defmodule Continuum.Test do
   end
 
   defp fire_journal_timer(instance, run_id, journal) do
-    with {:ok, timer_event} <- latest_pending_timer(journal.load(instance, run_id)) do
+    history = journal.load(instance, run_id)
+
+    case List.last(history) do
+      %{type: :signal_awaited, timeout_timer_id: _} = event when journal == Journal.InMemory ->
+        with {:ok, _winner} <- journal.fire_signal_timeout(instance, run_id, event) do
+          Engine.wake(instance, run_id)
+          :ok
+        end
+
+      _ ->
+        fire_regular_timer(instance, run_id, journal, history)
+    end
+  end
+
+  defp fire_regular_timer(instance, run_id, journal, history) do
+    with {:ok, timer_event} <- latest_pending_timer(history) do
       :ok =
         journal.append!(
           instance,

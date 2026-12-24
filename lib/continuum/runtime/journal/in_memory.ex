@@ -47,6 +47,22 @@ defmodule Continuum.Runtime.Journal.InMemory do
     |> unwrap_write!(:append!)
   end
 
+  @doc false
+  def schedule_signal_await!(instance, run_id, event, token) do
+    append!(instance, run_id, event, token)
+  end
+
+  @doc false
+  def resolve_signal_await(instance, run_id, event, _token) do
+    GenServer.call(__MODULE__, {:resolve_wait, instance.name, run_id, event, false})
+    |> unwrap_write!(:resolve_signal_await)
+  end
+
+  @doc false
+  def fire_signal_timeout(instance, run_id, event) do
+    GenServer.call(__MODULE__, {:resolve_wait, instance.name, run_id, event, true})
+  end
+
   @impl true
   def load(%Instance{} = instance, run_id) do
     GenServer.call(__MODULE__, {:load, instance.name, run_id})
@@ -220,7 +236,8 @@ defmodule Continuum.Runtime.Journal.InMemory do
           input: input,
           events: [],
           snapshots: [],
-          signal_buffer: %{},
+          signal_buffer: [],
+          signal_timer: nil,
           signal_delivery_ids: MapSet.new(),
           state: :running,
           result: nil,
@@ -358,9 +375,7 @@ defmodule Continuum.Runtime.Journal.InMemory do
           state =
             update_run(state, instance_name, run_id, fn run ->
               run
-              |> Map.update(:signal_buffer, %{name => [payload]}, fn buffer ->
-                Map.update(buffer, name, [payload], &(&1 ++ [payload]))
-              end)
+              |> Map.update!(:signal_buffer, &(&1 ++ [{name, payload, DateTime.utc_now()}]))
               |> record_signal_delivery(name, delivery_id)
             end)
 
@@ -371,22 +386,38 @@ defmodule Continuum.Runtime.Journal.InMemory do
 
   def handle_call({:consume_buffered_signal, instance_name, run_id, name}, _from, state) do
     case get_run_state(state, instance_name, run_id) do
-      %{signal_buffer: buffer} when is_map(buffer) ->
-        case Map.get(buffer, name, []) do
-          [payload | rest] ->
-            state =
-              update_run(state, instance_name, run_id, fn run ->
-                Map.put(run, :signal_buffer, put_buffer(buffer, name, rest))
-              end)
+      %{signal_buffer: buffer} = run ->
+        case pop_signal(buffer, [name], nil) do
+          {^name, payload, rest} ->
+            next = put_run(state, instance_name, run_id, %{run | signal_buffer: rest})
+            {:reply, {:ok, payload}, next}
 
-            {:reply, {:ok, payload}, state}
-
-          [] ->
+          :none ->
             {:reply, :none, state}
         end
 
       _ ->
         {:reply, :none, state}
+    end
+  end
+
+  def handle_call({:resolve_wait, instance_name, run_id, event, force?}, {pid, _}, state) do
+    run = get_run_state(state, instance_name, run_id)
+
+    tail = run && run.state in [:running, :suspended] && List.last(run.events)
+
+    case tail do
+      ^event ->
+        {result, run} = resolve_wait(run, event, pid, force?)
+        {:reply, {:ok, result}, put_run(state, instance_name, run_id, run)}
+
+      # Test.fire_timer may have settled this wait between append and resolve.
+      %{seq: seq, command_id: command} = winner
+      when not force? and seq == event.seq + 1 and command == event.command_id ->
+        {:reply, {:ok, recorded_winner(winner)}, state}
+
+      _ ->
+        {:reply, {:error, :no_pending_timer}, state}
     end
   end
 
@@ -532,8 +563,50 @@ defmodule Continuum.Runtime.Journal.InMemory do
   defp reply_child_outcome({:failed, error}, event), do: {:failed, error, event}
   defp reply_child_outcome(:cancelled, event), do: {:cancelled, event}
 
-  defp put_buffer(buffer, name, []), do: Map.delete(buffer, name)
-  defp put_buffer(buffer, name, rest), do: Map.put(buffer, name, rest)
+  defp pop_signal(buffer, names, deadline) do
+    case Enum.split_while(buffer, fn {name, _, _} -> name not in names end) do
+      {_, []} ->
+        :none
+
+      {before, [{name, payload, at} | rest]} ->
+        if is_nil(deadline) or DateTime.compare(at, deadline) == :lt,
+          do: {name, payload, before ++ rest},
+          else: :none
+    end
+  end
+
+  defp recorded_winner(%{type: :signal_received} = event), do: {:ok, event.payload, event}
+  defp recorded_winner(%{type: :timer_fired} = event), do: {:timeout, event}
+
+  # Pop and record the winner in a single server call, including when a
+  # test advances a timer concurrently with delivery.
+  defp resolve_wait(run, event, pid, force?) do
+    if run.signal_timer, do: Process.cancel_timer(run.signal_timer)
+    run = %{run | signal_timer: nil}
+    deadline = Map.get(event, :timeout_at)
+    base = %{seq: event.seq + 1, command_id: event.command_id}
+
+    case pop_signal(run.signal_buffer, event.name, deadline) do
+      {name, payload, rest} ->
+        winner = Map.merge(base, %{type: :signal_received, name: name, payload: payload})
+        {recorded_winner(winner), %{run | signal_buffer: rest, events: run.events ++ [winner]}}
+
+      :none when is_nil(deadline) ->
+        {:none, run}
+
+      :none ->
+        remaining = DateTime.diff(deadline, DateTime.utc_now(), :microsecond)
+
+        if force? or remaining <= 0 do
+          winner = Map.merge(base, %{type: :timer_fired, timer_id: event.timeout_timer_id})
+          {recorded_winner(winner), %{run | events: run.events ++ [winner]}}
+        else
+          delay = min(div(remaining + 999, 1000), 4_294_967_295)
+          timer = Process.send_after(pid, :continuum_signal_timeout, delay)
+          {:none, %{run | signal_timer: timer}}
+        end
+    end
+  end
 
   defp get_run_state(state, instance_name, run_id) do
     state

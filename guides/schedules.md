@@ -113,7 +113,7 @@ terminal schedule is never retried automatically.
 ## Upgrade an existing installation
 
 Fresh installations include the current schema. A fully migrated v0.11.0
-database needs no migration for v0.11.1. On PostgreSQL and SQLite, apply
+database needs no migration for v0.12.0. On PostgreSQL and SQLite, apply
 only the missing steps below. Stop workers and writers during migration. An
 older worker can still hand a new lease to a process from a previous start.
 
