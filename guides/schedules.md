@@ -112,9 +112,9 @@ terminal schedule is never retried automatically.
 
 ## Upgrade an existing installation
 
-Fresh installations include the current schema. Existing PostgreSQL and
-SQLite installations must apply the migrations below before starting this
-revision. Stop workers and writers during the upgrade. In particular, an
+Fresh installations include the current schema. A fully migrated v0.11.0
+database needs no migration for v0.11.1. On PostgreSQL and SQLite, apply
+only the missing steps below. Stop workers and writers during migration. An
 older worker can still hand a new lease to a process from a previous start.
 
 **If your database predates v0.11.0**, apply the calendar migration first.
@@ -132,7 +132,8 @@ columns already. Existing interval definitions keep their exact UTC cursors
 and cadence. The migration adds the cron expression, time zone and generation
 error to each definition. Workflow journals and snapshots remain unchanged.
 
-**From the v0.11.0 schema**, add run and activity result identities.
+**If the calendar migration is in place but run and activity result identities
+are missing**, apply the identity migration with `--from 0.11.0`.
 The migration moves completed children from earlier
 parent runs to the current successor when the recorded continuation links
 lead to a single tip in the same namespace. It leaves ambiguous or broken

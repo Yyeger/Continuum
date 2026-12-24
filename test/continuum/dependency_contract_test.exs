@@ -7,7 +7,9 @@ defmodule Continuum.DependencyContractTest do
              |> Keyword.fetch!(:deps)
              |> Enum.find(&match?({:postgrex, _}, &1))
 
-    assert requirement =~ "0.22.4"
+    refute Version.match?("0.22.4", requirement)
+    refute Version.match?("0.23.0", requirement)
+    assert Version.match?("0.23.1", requirement)
   end
 
   test "database dependencies exclude vulnerable releases" do
@@ -22,7 +24,7 @@ defmodule Continuum.DependencyContractTest do
     assert Version.match?("3.2.1", decimal)
   end
 
-  test "Observer requires patched Phoenix and LiveView releases" do
+  test "Observer requires patched Phoenix, LiveView and Plug releases when installed" do
     deps = Keyword.fetch!(Mix.Project.config(), :deps)
 
     assert {:phoenix, phoenix, _} = List.keyfind(deps, :phoenix, 0)
@@ -34,8 +36,14 @@ defmodule Continuum.DependencyContractTest do
       assert Version.match?("1.8.18", phoenix)
     end
 
-    assert {:phoenix_live_view, live_view, _} = List.keyfind(deps, :phoenix_live_view, 0)
-    refute Version.match?("1.2.15", live_view)
-    assert Version.match?("1.2.16", live_view)
+    assert {:phoenix_live_view, live_view, [optional: true]} =
+             List.keyfind(deps, :phoenix_live_view, 0)
+
+    refute Version.match?("1.2.16", live_view)
+    assert Version.match?("1.2.17", live_view)
+
+    assert {:plug, plug, [optional: true]} = List.keyfind(deps, :plug, 0)
+    refute Version.match?("1.20.6", plug)
+    assert Version.match?("1.21.0", plug)
   end
 end

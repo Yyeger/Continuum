@@ -154,12 +154,22 @@ defmodule Continuum.Test.ClusterCase do
         :ok
 
       {:error, reason} ->
-        System.cmd("epmd", ["-daemon"], stderr_to_stdout: true)
-
-        case do_start_distribution() do
-          :ok -> :ok
-          {:error, _retry_reason} -> raise "failed to start distributed node: #{inspect(reason)}"
+        case System.cmd("epmd", ["-daemon"], stderr_to_stdout: true) do
+          {_, 0} -> retry_distribution(20)
+          {output, _} -> raise "failed to start epmd after #{inspect(reason)}: #{output}"
         end
+    end
+  end
+
+  # On a cold runner epmd can return before its daemon accepts registrations.
+  # Retry only node startup, never the cluster scenario itself.
+  defp retry_distribution(attempts) do
+    Process.sleep(50)
+
+    case do_start_distribution() do
+      :ok -> :ok
+      {:error, _} when attempts > 1 -> retry_distribution(attempts - 1)
+      {:error, reason} -> raise "failed to start distributed node: #{inspect(reason)}"
     end
   end
 
@@ -221,6 +231,7 @@ defmodule Continuum.Test.ClusterNode do
     Continuum.VersionRegistry.ensure_registered(Continuum.Test.ClusterFlows.SideEffectFlow)
     Continuum.VersionRegistry.ensure_registered(Continuum.Test.ClusterFlows.SignalFlow)
     Continuum.VersionRegistry.ensure_registered(Continuum.Test.ClusterFlows.ActivityFlow)
+    Continuum.VersionRegistry.ensure_registered(Continuum.Test.ClusterFlows.ApprovalFlow)
 
     :ok
   end

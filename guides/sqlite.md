@@ -36,7 +36,7 @@ Add the adapter next to Continuum:
 ```elixir
 def deps do
   [
-    {:continuum, "~> 0.11.0"},
+    {:continuum, "~> 0.11.1"},
     {:ecto_sqlite3, "~> 0.25"}
   ]
 end
@@ -111,9 +111,10 @@ mix ecto.migrate
 The generator detects the SQLite adapter and writes the SQLite schema: the
 same tables and partial indexes, a single `continuum_events` table, and a
 `continuum_sequences` counter in place of the PostgreSQL lease-token sequence.
-For an existing SQLite installation on v0.9.x, v0.10.0 or v0.11.0, follow the
+For an existing SQLite installation missing the calendar or identity columns, follow the
 [schema upgrade](schedules.md#upgrade-an-existing-installation)
-before starting the updated runtime.
+before starting the updated runtime. A fully migrated v0.11.0 database
+needs no migration for v0.11.1.
 
 ## How the runtime adapts
 

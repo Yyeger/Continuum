@@ -1,5 +1,36 @@
 # Changelog
 
+## v0.11.1 — 2026-12-24 — Dependency security and OTP 28
+
+**No database migration is needed from a fully migrated v0.11.0 installation.**
+The workflow API, journal format and snapshots are unchanged. For earlier
+schemas, follow the [upgrade guide](guides/schedules.md#upgrade-an-existing-installation).
+
+- Update direct Postgrex requirements to `~> 0.23.1`. This excludes 0.22.4
+  and 0.23.0, which are affected by [CVE-2026-139965](https://osv.dev/vulnerability/EEF-CVE-2026-139965).
+- Applications using Phoenix LiveView need at least 1.2.17. Applications
+  using Plug need at least 1.21.0. Both dependencies remain optional.
+  Run `mix deps.get` and `mix hex.audit` in the host application.
+  [Plug 1.21](https://hexdocs.pm/plug/1.21.0/changelog.html) lowers the default
+  JSON body limit from 8 MB to 1 MB and separates uploaded file limits from
+  the multipart in-memory limit. Review your parser settings before deploying.
+- Add Elixir 1.20 / OTP 28 / PostgreSQL 17 to CI. A cluster regression
+  checks that a second dispatcher cannot reclaim a slow activity while
+  its lease renews. A fresh node reuses the recorded result after duplicate
+  approval delivery. External effects interrupted before commit still require
+  idempotency or reconciliation at the provider.
+- Give the Erlang port mapper time to start on cold cluster test runners.
+
+### Verification
+
+On PostgreSQL 17 and SQLite, all 1,031 checks passed on OTP 29 with seeds
+0, 1, 42, 100, 1000 and 99999 and in the paranoid replay sweep. OTP 28
+passed the regular suite and the four failure-injection tests. All 16
+cluster tests passed separately on both OTP versions. Clean minimum and
+latest dependency resolutions passed the suite and Hex audit. Both lockfiles,
+the downstream consumer, the SQLite quickstart and the orders recovery
+demo passed their checks.
+
 ## v0.11.0 — 2026-12-12 — Cron schedules and workflow recovery
 
 **Database upgrade required on PostgreSQL and SQLite.** Stop workers and

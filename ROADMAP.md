@@ -1,8 +1,131 @@
 # Continuum roadmap
 
-The current package version is **0.11.0**. See [mix.exs](mix.exs) and
+The current package version is **0.11.1**. See [mix.exs](mix.exs) and
 the [changelog](CHANGELOG.md) for release notes and verification.
-The v1.0.0 milestone remains a proposal.
+
+## v0.11.1 — Dependency security and compatibility
+
+- Require Postgrex 0.23.1 or a later 0.23 patch. Raise the minimum versions
+  of LiveView and Plug when installed. Audit the library, the orders example
+  and clean resolutions of both the minimum and latest supported dependencies.
+- Test OTP 28 alongside OTP 27 and 29. Cover a slow activity, a competing
+  worker and replay after restart on PostgreSQL
+  ([issue #5](https://github.com/Yyeger/Continuum/issues/5)). Postgrex
+  0.22.4 is excluded because of a [security advisory](https://osv.dev/vulnerability/EEF-CVE-2026-139965).
+- Keep the v0.11.0 schema, journal format and workflow API unchanged.
+
+## Examples, benchmarks and adoption
+
+1. Build a runnable human approval example inspired by the
+   [AshAgent evaluation](https://github.com/lukegalea/ash_agent/issues/65).
+   Count calls to a simulated model, restart while waiting for approval and
+   deliver the same decision twice. Show how a committed result is reused
+   and how the host handles an external effect with an unknown outcome.
+   Try the same workflow in an Ash application with Ash actions in activities.
+2. Compare a GenServer, Oban, Oban Pro, Temporal and Continuum on the same
+   business process. Include when a simple background job is enough.
+3. Publish a production checklist covering migrations, version retention,
+   event partitions, pruning, monitoring and recovery.
+4. Publish reproducible [benchmarks](bench/) for 100,000 suspended workflows,
+   concurrent activities, long histories and recovery after node failure.
+   Include hardware, database settings, latency and throughput with results.
+5. Extend the [orders example](examples/continuum_example_orders/README.md)
+   with a payment webhook, duplicate delivery and recovery after a crash.
+   Explore an isolated interactive demo and a Jido example after collecting
+   feedback from users trying the first integration.
+
+## Proposed releases
+
+Prioritize reliable incoming events and safe deployments. Use feedback from
+the integration examples to refine the scope. Release numbers and API names
+below are proposals. See the [implemented milestones](#release-milestones)
+for features available through v0.11.0.
+
+### v0.12.0 — Webhooks and workflow signals
+
+A payment webhook arrives while an order is waiting for payment. The app
+needs to save the payment and notify the workflow, even if it crashes just
+after the database commits or the provider sends the event twice.
+
+1. **Transactional signals.** Add `Continuum.Multi.signal` alongside
+   [enqueue and scheduling](lib/continuum/multi.ex). Write the signal and
+   the application changes in one `Ecto.Multi` on the same repo. Wake the
+   workflow only after commit. A rollback must also release the delivery ID
+   so the provider can retry.
+2. **Wait for multiple signals.** Let `await_any` wait for payment, a
+   cancellation request or a payment failure with one shared deadline.
+   Record the winning signal or timeout once, leave other signals queued
+   and reproduce the same outcome during replay, with or without a snapshot.
+
+Verify rollback, a crash immediately after commit, concurrent deliveries
+and retries across `continue_as_new` on PostgreSQL and SQLite. Preserve
+[signal validation](guides/signal-contracts.md), namespace checks and
+[delivery guarantees](guides/idempotent-ingress.md#unique-signals).
+
+### v0.13.0 — Keeping workflows running across deployments
+
+- Automate preservation of [historical workflow and helper BEAMs](guides/workflow-versioning.md#pure-helper-versions).
+  Generate a manifest so a clean release can include the required versions
+  and their transitive `Continuum.Pure` dependencies.
+- Extend `mix continuum.versions.check --strict` to detect missing helpers
+  and flag queued activities whose module, function or arity is unavailable.
+  Document how to handle changes to activity inputs that an export check
+  cannot detect.
+- Add bounded, read-only [replay](guides/replay.md) across a selection of
+  histories. Report drift and missing versions separately so teams can
+  investigate individual runs before deploying.
+
+In CI, build two application releases from clean directories. Suspend a
+workflow on the first, change a helper in the second, then upgrade and
+resume the original run. Verify that it uses the old helper, new runs use
+the new helper and previously committed activities do not execute again.
+
+### v0.14.0 — Updating and retiring recurring schedules
+
+Today, even a [paused schedule](guides/schedules.md#recurring-utc-intervals)
+keeps its workflow version pinned. A billing team should be able to move
+next month's invoices to a new workflow while this month's runs finish.
+
+- Preview and apply changes to the interval, cron rule, time zone or pinned
+  workflow version from a chosen point in time. Preserve queued occurrences,
+  run IDs and history. Show which rule and version a backfill would use
+  when its date range crosses the change.
+- Retire a definition permanently. Stop generating occurrences and let
+  pending work finish. Version cleanup should release the old code once
+  no runs, schedules or other definitions require it.
+- On both databases, change a schedule while the runner is generating
+  occurrences. Verify that retries create at most one run per scheduled slot.
+
+### v1.0.0-rc.1 — Compatibility testing
+
+Review the [public result types](guides/public-types.md) and document which
+APIs, error values, journal formats and snapshots will remain compatible.
+Exercise upgrades from supported earlier releases on PostgreSQL and SQLite
+with live runs and recurring schedules. Publish benchmark results and
+migration instructions. Review the production checklist with users and
+resolve replay or migration regressions before the stable release.
+
+### v1.0.0 — Public API stability
+
+Freeze the reviewed public API and publish the compatibility and deprecation
+policy with the stable release. Track this work in
+[issue #3](https://github.com/Yyeger/Continuum/issues/3).
+
+## Later candidates
+
+**Signal with start.** Let the first event for an order create the workflow
+and deliver the signal atomically. Before adding an API, define how a business
+key selects a run after completion or pruning and how a separate delivery ID
+deduplicates messages across a continuation chain.
+
+Revisit cluster-wide activity limits after 1.0 if users need them. Distinguish
+the number of simultaneous calls across nodes from a provider's requests
+per second. Existing [queue limits](guides/activities-retries-idempotency.md)
+apply per runtime instance.
+
+Other open ideas include workflow updates that return a business result,
+payload encryption, a virtual test clock, manual retries of failed batch
+members and workflow execution deadlines.
 
 ## v0.9.4 (implemented) — Reliability and developer experience
 
@@ -172,12 +295,6 @@ children to verified successor runs. Fresh installations include both changes.
 
 All 1,031 checks passed on each of the six seeds in [CLAUDE.md](CLAUDE.md).
 The paranoid replay sweep and all 15 cluster tests passed separately.
-
-### v1.0.0 — Public API stability
-
-Review the [public result types](guides/public-types.md), document compatibility
-guarantees and verify migration and replay paths against earlier releases
-before freezing the public API. See [issue #3](https://github.com/Yyeger/Continuum/issues/3).
 
 ## v0.9.3 scheduling features
 

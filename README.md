@@ -36,8 +36,8 @@ dependency, no polyglot SDK. It lives in your application's supervision tree
 and uses the database you already run — including SQLite, for applications
 that run on a single node.
 
-**Upgrading to v0.11.0?** Existing PostgreSQL and SQLite installations need
-[schema migrations](#database-upgrade) before the new runtime starts.
+**Upgrading to v0.11.1?** Update your dependency requirements. A database
+fully migrated to v0.11.0 needs no further [schema changes](#database-upgrade).
 
 ## See it happen
 
@@ -230,17 +230,17 @@ and calls `set_query/2` again.
 
 ## Installation
 
-Continuum supports Elixir 1.19 and 1.20. CI exercises the compatibility
-endpoints on Elixir 1.19 / OTP 27 / PostgreSQL 14 and Elixir 1.20 / OTP 29 /
-PostgreSQL 18, in addition to scheduled failure-injection lanes.
+Continuum supports Elixir 1.19 and 1.20. CI tests Elixir 1.19 with OTP 27
+and PostgreSQL 14, and Elixir 1.20 with OTP 28 and PostgreSQL 17 or OTP 29
+and PostgreSQL 18.
 
 Add Continuum and a Postgres driver to your dependencies:
 
 ```elixir
 def deps do
   [
-    {:continuum, "~> 0.11.0"},
-    {:postgrex, "~> 0.22.4"}
+    {:continuum, "~> 0.11.1"},
+    {:postgrex, "~> 0.23.1"}
   ]
 end
 ```
@@ -293,8 +293,14 @@ end
 
 ## Database upgrade
 
-**Stop workers and writers before migrating to v0.11.0.** If the database
-is on v0.9.x or v0.10.0, use the v0.11.0 generator to apply both migrations
+**From a fully migrated v0.11.0 database**, update dependencies only.
+Change any direct Postgrex constraint to `~> 0.23.1`. If you use LiveView
+or Plug, the minimum versions are 1.2.17 and 1.21.0 respectively.
+Run `mix deps.get` and `mix hex.audit`, then review
+[Plug's new request size defaults](https://hexdocs.pm/plug/1.21.0/changelog.html).
+
+**Stop workers and writers before applying schema changes.** If the database
+is on v0.9.x or v0.10.0, use the current generator to apply both migrations
 in order on PostgreSQL or SQLite. Replace `0.9.3` with the version you're
 upgrading from in the **first** command only. Use your repo throughout.
 The second step always takes `--from 0.11.0` because it starts from the
@@ -516,13 +522,13 @@ for a Phoenix app exercising activity → signal/timeout → compensation,
 parent/child batches, `continue_as_new`, per-workflow snapshots, namespaces,
 the Observer, and OpenTelemetry.
 
-For v0.11.0, follow the [schema upgrade](guides/schedules.md#upgrade-an-existing-installation).
+For databases predating v0.11.0, follow the [schema upgrade](guides/schedules.md#upgrade-an-existing-installation).
 The [migration guides](https://github.com/Yyeger/Continuum/tree/main/guides/migrations)
 cover earlier releases.
 
 ## Status
 
-Continuum is **v0.11.0 (pre-1.0)**. The durable engine, determinism enforcement,
+Continuum is **v0.11.1 (pre-1.0)**. The durable engine, determinism enforcement,
 workflow composition, observability, and clustering surface are implemented and
 covered by tests, including crash-resume, lease-fencing races, and
 property-based replay. APIs may still change before 1.0 — pin to a specific

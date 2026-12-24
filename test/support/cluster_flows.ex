@@ -48,4 +48,30 @@ defmodule Continuum.Test.ClusterFlows do
       activity(Activity.run(input), retry: [max_attempts: 2])
     end
   end
+
+  defmodule SlowCall do
+    @moduledoc false
+
+    use Continuum.Activity, retry: [max_attempts: 2]
+
+    def run(origin) do
+      send({__MODULE__, origin}, {:call_started, self()})
+
+      receive do
+        {:finish, result} -> {:ok, result}
+      end
+    end
+  end
+
+  defmodule ApprovalFlow do
+    @moduledoc false
+
+    use Continuum.Workflow, version: 1
+
+    def run(origin) do
+      {:ok, result} = activity(SlowCall.run(origin))
+      decision = await(signal(:approval))
+      {decision, result}
+    end
+  end
 end

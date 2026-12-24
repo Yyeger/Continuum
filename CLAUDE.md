@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Orientation for agents working on Continuum. Current package version: **0.11.0**.
+Orientation for agents working on Continuum. Current package version: **0.11.1**.
 The [changelog](CHANGELOG.md) records release verification and upgrade steps.
 
 [ROADMAP.md](ROADMAP.md) is the current scope record. Setup and verification
@@ -86,7 +86,8 @@ and do not recreate `CONTRIBUTING.md`.
 
 ## Setup and verification
 
-Fresh installations include the full schema. For the [v0.11.0 upgrade](guides/schedules.md#upgrade-an-existing-installation)
+Fresh installations include the full schema. A fully migrated v0.11.0 database
+needs no schema changes for v0.11.1. For the [v0.11.0 upgrade](guides/schedules.md#upgrade-an-existing-installation)
 from v0.9.x or v0.10.0 on either database, stop workers and writers. Generate
 and apply the calendar migration using the installed version, then generate
 and apply the identity migration with `--from 0.11.0`. Run
