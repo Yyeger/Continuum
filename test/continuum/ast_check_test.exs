@@ -610,6 +610,31 @@ defmodule Continuum.AstCheckTest do
       assert :ok == AstCheck.scan(excepted)
     end
 
+    test "rejects every spelling of the wall clock and the system environment" do
+      ast =
+        quote do
+          System.fetch_env("MODE")
+          NaiveDateTime.local_now()
+          :erlang.timestamp()
+          :erlang.localtime()
+          :erlang.universaltime()
+          :calendar.local_time()
+          :calendar.universal_time()
+        end
+
+      assert {:error, violations} = AstCheck.scan(ast)
+
+      assert Enum.map(violations, & &1.mfa) == [
+               {System, :fetch_env},
+               {NaiveDateTime, :local_now},
+               {:erlang, :timestamp},
+               {:erlang, :localtime},
+               {:erlang, :universaltime},
+               {:calendar, :local_time},
+               {:calendar, :universal_time}
+             ]
+    end
+
     test "rejects :erlang and :os time/uniqueness primitives" do
       ast =
         quote do
