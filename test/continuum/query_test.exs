@@ -96,6 +96,31 @@ defmodule Continuum.QueryTest do
     assert Enum.map(page.entries, & &1.run_id) |> Enum.sort() == Enum.sort([older, newer])
   end
 
+  test "state and workflow filters take atoms with every operator" do
+    done = insert_run!(%{value: 1}, %{})
+    waiting = insert_run!(%{value: 2}, %{})
+    Repo.update_all(from(r in Run, where: r.id == ^done), set: [state: "completed"])
+    Repo.update_all(from(r in Run, where: r.id == ^waiting), set: [state: "suspended"])
+
+    ids = fn condition ->
+      assert {:ok, page} = Continuum.list_runs(where: [condition])
+      page.entries |> Enum.map(& &1.run_id) |> Enum.sort()
+    end
+
+    both = Enum.sort([done, waiting])
+
+    assert ids.({:eq, :state, :completed}) == [done]
+    assert ids.({:neq, :state, :completed}) == [waiting]
+    assert ids.({:in, :state, [:completed]}) == [done]
+    assert ids.({:in, :state, [:completed, "suspended"]}) == both
+
+    assert ids.({:eq, :workflow, QueryFlow}) == both
+    assert ids.({:in, :workflow, [QueryFlow]}) == both
+    assert ids.({:neq, :workflow, QueryFlow}) == []
+
+    assert {:ok, %{entries: [_, _]}} = Continuum.list_runs(workflow: QueryFlow)
+  end
+
   test "lineage and null filters compose with namespace and keyset pagination" do
     parent = insert_run!(%{}, %{})
     child = insert_run!(%{}, %{})
