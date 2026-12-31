@@ -369,17 +369,11 @@ defmodule Continuum.Query do
   defp apply_condition(_query, condition), do: {:error, {:invalid_condition, condition}}
 
   # States and workflows are stored as strings, but callers have atoms: the
-  # state of a `Continuum.Run` and the workflow module, whose stored name has
-  # no `Elixir.` prefix.
+  # state of a `Continuum.Run` and the workflow module, which is stored as
+  # `VersionRegistry` writes it.
   defp field_value(:state, value), do: value |> to_string() |> String.downcase()
 
-  defp field_value(:workflow, value) when is_atom(value) do
-    case Atom.to_string(value) do
-      "Elixir." <> name -> name
-      name -> name
-    end
-  end
-
+  defp field_value(:workflow, value) when is_atom(value), do: inspect(value)
   defp field_value(_field, value), do: value
 
   defp compare_field(query, :eq, field, value),

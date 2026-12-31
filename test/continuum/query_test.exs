@@ -12,6 +12,15 @@ defmodule Continuum.QueryTest do
     end
   end
 
+  # A module name doesn't have to be an alias.
+  defmodule :continuum_atom_flow do
+    use Continuum.Workflow, version: 1
+
+    def run(input) do
+      Continuum.side_effect(fn -> {:ok, input.value} end)
+    end
+  end
+
   setup do
     Repo.delete_all(Event)
     Repo.delete_all(Run)
@@ -119,6 +128,20 @@ defmodule Continuum.QueryTest do
     assert ids.({:neq, :workflow, QueryFlow}) == []
 
     assert {:ok, %{entries: [_, _]}} = Continuum.list_runs(workflow: QueryFlow)
+  end
+
+  test "workflow filters take modules that are not aliases" do
+    atom = insert_run!(%{value: 1}, %{}, :continuum_atom_flow)
+    other = insert_run!(%{value: 2}, %{})
+
+    for {filter, expected} <- [
+          {[where: [{:eq, :workflow, :continuum_atom_flow}]], atom},
+          {[where: [{:in, :workflow, [:continuum_atom_flow]}]], atom},
+          {[where: [{:neq, :workflow, :continuum_atom_flow}]], other},
+          {[workflow: :continuum_atom_flow], atom}
+        ] do
+      assert {:ok, %{entries: [%{run_id: ^expected}]}} = Continuum.list_runs(filter)
+    end
   end
 
   test "lineage and null filters compose with namespace and keyset pagination" do
@@ -267,14 +290,14 @@ defmodule Continuum.QueryTest do
              Continuum.set_attributes(Ecto.UUID.generate(), %{bad: self()})
   end
 
-  defp insert_run!(input, attributes) do
+  defp insert_run!(input, attributes, workflow \\ QueryFlow) do
     run_id = Ecto.UUID.generate()
 
     :ok =
       Postgres.start_run(
         Continuum.Runtime.Instance.default(),
         run_id,
-        QueryFlow,
+        workflow,
         input,
         attributes: attributes
       )
