@@ -12,6 +12,15 @@ defmodule Continuum.QueryTest do
     end
   end
 
+  # A module name doesn't have to be an alias.
+  defmodule :continuum_atom_flow do
+    use Continuum.Workflow, version: 1
+
+    def run(input) do
+      Continuum.side_effect(fn -> {:ok, input.value} end)
+    end
+  end
+
   setup do
     Repo.delete_all(Event)
     Repo.delete_all(Run)
@@ -94,6 +103,45 @@ defmodule Continuum.QueryTest do
 
     assert {:ok, page} = Continuum.list_runs(where: [{:in, :state, ["completed", "suspended"]}])
     assert Enum.map(page.entries, & &1.run_id) |> Enum.sort() == Enum.sort([older, newer])
+  end
+
+  test "state and workflow filters take atoms with every operator" do
+    done = insert_run!(%{value: 1}, %{})
+    waiting = insert_run!(%{value: 2}, %{})
+    Repo.update_all(from(r in Run, where: r.id == ^done), set: [state: "completed"])
+    Repo.update_all(from(r in Run, where: r.id == ^waiting), set: [state: "suspended"])
+
+    ids = fn condition ->
+      assert {:ok, page} = Continuum.list_runs(where: [condition])
+      page.entries |> Enum.map(& &1.run_id) |> Enum.sort()
+    end
+
+    both = Enum.sort([done, waiting])
+
+    assert ids.({:eq, :state, :completed}) == [done]
+    assert ids.({:neq, :state, :completed}) == [waiting]
+    assert ids.({:in, :state, [:completed]}) == [done]
+    assert ids.({:in, :state, [:completed, "suspended"]}) == both
+
+    assert ids.({:eq, :workflow, QueryFlow}) == both
+    assert ids.({:in, :workflow, [QueryFlow]}) == both
+    assert ids.({:neq, :workflow, QueryFlow}) == []
+
+    assert {:ok, %{entries: [_, _]}} = Continuum.list_runs(workflow: QueryFlow)
+  end
+
+  test "workflow filters take modules that are not aliases" do
+    atom = insert_run!(%{value: 1}, %{}, :continuum_atom_flow)
+    other = insert_run!(%{value: 2}, %{})
+
+    for {filter, expected} <- [
+          {[where: [{:eq, :workflow, :continuum_atom_flow}]], atom},
+          {[where: [{:in, :workflow, [:continuum_atom_flow]}]], atom},
+          {[where: [{:neq, :workflow, :continuum_atom_flow}]], other},
+          {[workflow: :continuum_atom_flow], atom}
+        ] do
+      assert {:ok, %{entries: [%{run_id: ^expected}]}} = Continuum.list_runs(filter)
+    end
   end
 
   test "lineage and null filters compose with namespace and keyset pagination" do
@@ -242,14 +290,14 @@ defmodule Continuum.QueryTest do
              Continuum.set_attributes(Ecto.UUID.generate(), %{bad: self()})
   end
 
-  defp insert_run!(input, attributes) do
+  defp insert_run!(input, attributes, workflow \\ QueryFlow) do
     run_id = Ecto.UUID.generate()
 
     :ok =
       Postgres.start_run(
         Continuum.Runtime.Instance.default(),
         run_id,
-        QueryFlow,
+        workflow,
         input,
         attributes: attributes
       )

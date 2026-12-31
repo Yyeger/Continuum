@@ -342,6 +342,7 @@ defmodule Continuum.Query do
 
   defp apply_condition(query, {:in, field, values}) when is_list(values) do
     with {:ok, field} <- query_field(field) do
+      values = Enum.map(values, &field_value(field, &1))
       {:ok, from(r in query, where: field(r, ^field) in ^values)}
     end
   end
@@ -357,15 +358,23 @@ defmodule Continuum.Query do
   defp apply_condition(query, {:eq, :state, value}), do: {:ok, apply_state(query, value)}
 
   defp apply_condition(query, {:eq, :workflow, value}),
-    do: {:ok, from(r in query, where: r.workflow == ^to_string(value))}
+    do: {:ok, from(r in query, where: r.workflow == ^to_string(field_value(:workflow, value)))}
 
   defp apply_condition(query, {op, field, value}) when op in [:eq, :neq, :lt, :lte, :gt, :gte] do
     with {:ok, field} <- query_field(field) do
-      {:ok, compare_field(query, op, field, value)}
+      {:ok, compare_field(query, op, field, field_value(field, value))}
     end
   end
 
   defp apply_condition(_query, condition), do: {:error, {:invalid_condition, condition}}
+
+  # States and workflows are stored as strings, but callers have atoms: the
+  # state of a `Continuum.Run` and the workflow module, which is stored as
+  # `VersionRegistry` writes it.
+  defp field_value(:state, value), do: value |> to_string() |> String.downcase()
+
+  defp field_value(:workflow, value) when is_atom(value), do: inspect(value)
+  defp field_value(_field, value), do: value
 
   defp compare_field(query, :eq, field, value),
     do: from(r in query, where: field(r, ^field) == ^value)
@@ -389,7 +398,7 @@ defmodule Continuum.Query do
   defp apply_state(query, ""), do: query
 
   defp apply_state(query, state) do
-    state = state |> to_string() |> String.downcase()
+    state = field_value(:state, state)
 
     # `cancelled` has been a real terminal state since v0.5.2, and the v0.7.2
     # migration promotes legacy `failed` + encoded `:cancelled` rows into it, so
@@ -425,12 +434,12 @@ defmodule Continuum.Query do
   defp apply_workflow(query, "", _dialect), do: query
 
   defp apply_workflow(query, workflow, :sqlite) do
-    pattern = "%#{workflow}%"
+    pattern = "%#{field_value(:workflow, workflow)}%"
     from(r in query, where: like(r.workflow, ^pattern))
   end
 
   defp apply_workflow(query, workflow, :postgres) do
-    pattern = "%#{workflow}%"
+    pattern = "%#{field_value(:workflow, workflow)}%"
     from(r in query, where: ilike(r.workflow, ^pattern))
   end
 

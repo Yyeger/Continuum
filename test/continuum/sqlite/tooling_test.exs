@@ -374,6 +374,16 @@ defmodule Continuum.SQLite.ToolingTest do
       assert ids(name, namespace: "other", where: [{:eq, :continued_from_run_id, eu}]) == [other]
     end
 
+    test "filters states and workflows given as atoms", %{name: name, eu: eu, us: us} do
+      SQLiteRepo.update_all(from(r in Run, where: r.id == ^eu), set: [state: "completed"])
+
+      assert ids(name, where: [{:in, :state, [:completed]}]) == [eu]
+      assert ids(name, where: [{:neq, :state, :completed}]) == [us]
+      assert Enum.sort(ids(name, where: [{:eq, :workflow, EchoFlow}])) == Enum.sort([eu, us])
+      assert Enum.sort(ids(name, where: [{:in, :workflow, [EchoFlow]}])) == Enum.sort([eu, us])
+      assert Enum.sort(ids(name, workflow: EchoFlow)) == Enum.sort([eu, us])
+    end
+
     test "filter attributes by type, nesting, and negation", %{name: name, eu: eu, us: us} do
       assert ids(name, where: [{:eq, [:attributes, "region"], "eu"}]) == [eu]
       assert ids(name, where: [{:eq, [:attributes, :tier], 4}]) == [eu]
